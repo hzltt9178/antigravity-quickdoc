@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-qd-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>QuickDoc</title>
+<link rel="stylesheet" href="/style.css">
+<link id="hljsTheme" rel="stylesheet" href="/vendor/hljs-light.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar" class="topbar">
+    <div class="tb-group" id="tbLeft"></div>
+    <div class="tb-spacer"></div>
+    <div class="tb-group" id="tbRight"></div>
+    <div id="tbVariantMenu" class="menu hidden"></div>
+    <div id="tbFileMenu" class="menu hidden"></div>
+    <div id="tbToast" class="tb-toast hidden"></div>
+  </header>
+
+  <div id="notice" class="notice hidden"></div>
+
+  <main id="stage" class="stage">
+    <div id="findbar" class="findbar hidden">
+      <div class="find-row">
+        <input id="findInput" type="text" placeholder="查找" autocomplete="off" spellcheck="false">
+        <span id="findCount" class="find-count">0/0</span>
+        <button id="findCase" class="mini-btn" title="区分大小写">Aa</button>
+        <button id="findPrev" class="mini-btn" title="上一个 (Shift+Enter)">‹</button>
+        <button id="findNext" class="mini-btn" title="下一个 (Enter)">›</button>
+        <button id="findClose" class="mini-btn" title="关闭 (Esc)">×</button>
+      </div>
+      <div id="replaceRow" class="find-row replace-row hidden">
+        <input id="replaceInput" type="text" placeholder="替换为" autocomplete="off" spellcheck="false">
+        <button id="replaceOne" class="find-action" title="替换当前 (Enter)">替换</button>
+        <button id="replaceAll" class="find-action" title="全部替换 (Ctrl+Alt+Enter)">全部替换</button>
+      </div>
+    </div>
+
+    <div id="scroll" class="scroll">
+      <div id="doc" class="doc"></div>
+    </div>
+
+    <div id="edgeZone" class="edge-zone"></div>
+    <div id="drawerHandle" class="drawer-handle hidden" title="大纲 / 缩略图 (Ctrl+O)">▎›</div>
+    <aside id="drawer" class="drawer hidden"></aside>
+
+    <div id="sheetbar" class="sheetbar hidden"></div>
+
+    <div id="empty" class="empty">
+      <div class="empty-mark">▤</div>
+      <div class="empty-title">QuickDoc</div>
+      <div class="empty-sub">拖入文件，或粘贴一个本地路径</div>
+      <div class="path-row">
+        <input id="pathInput" type="text" placeholder="C:\Users\...\文档.docx" autocomplete="off" spellcheck="false">
+        <button id="pathOpen" class="primary-btn">打开</button>
+      </div>
+      <div id="recentList" class="recent-list"></div>
+    </div>
+
+    <div id="dropOverlay" class="drop-overlay hidden"><div class="drop-inner">松开以打开</div></div>
+    <div id="quotePill" class="quote-pill hidden">引用</div>
+  </main>
+
+  <div id="switcher" class="switcher hidden">
+    <div class="switcher-box">
+      <input id="switchInput" type="text" placeholder="搜索最近文件…" autocomplete="off" spellcheck="false">
+      <div id="switchList" class="switch-list"></div>
+      <div class="switch-hint">↑↓ 选择 · Enter 打开 · Esc 关闭</div>
+    </div>
+  </div>
+</div>
+<script src="/preload.js"></script>
+<script src="/app.js" defer></script>
+</body>
+</html>
