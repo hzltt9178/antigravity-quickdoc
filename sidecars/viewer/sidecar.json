@@ -1,0 +1,48 @@
+{
+  "command": "node",
+  "args": [
+    "--max-old-space-size=384",
+    "server.mjs"
+  ],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "QuickDoc",
+  "description": "极简跨项目文档查看与编辑侧边栏（Word / PPT / Excel / PDF / Markdown / 代码 / 媒体）",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "QuickDoc",
+    "views": [
+      {
+        "title": "QuickDoc",
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "file_extensions": [
+          ".docx",
+          ".doc",
+          ".rtf",
+          ".odt",
+          ".pptx",
+          ".ppt",
+          ".ppsx",
+          ".pps",
+          ".potx",
+          ".pot",
+          ".odp",
+          ".xlsx",
+          ".xls",
+          ".csv",
+          ".tsv",
+          ".ods",
+          ".pdf",
+          ".md",
+          ".markdown",
+          ".html",
+          ".htm",
+          ".svg"
+        ]
+      }
+    ]
+  }
+}
