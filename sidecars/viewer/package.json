@@ -1,0 +1,20 @@
+{
+  "name": "antigravity-quickdoc-viewer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal cross-project document viewer & lossless editor sidecar for Antigravity 2.0",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test/smoke.test.mjs"
+  },
+  "dependencies": {
+    "docx-preview": "^0.3.3",
+    "highlight.js": "^11.10.0",
+    "jszip": "^3.10.1",
+    "katex": "^0.16.11",
+    "marked": "^15.0.0",
+    "pdfjs-dist": "3.11.174",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  }
+}
