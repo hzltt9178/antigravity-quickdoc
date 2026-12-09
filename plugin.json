@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-quickdoc",
+  "displayName": "QuickDoc",
+  "description": "极简跨项目文档查看与编辑侧边栏：支持 Word/PPT/Excel/PDF/Markdown/代码/媒体离线预览与跨目录无损原位编辑保存，原生接入官方引用提示栏。",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 QuickDoc 预览最新生成的文档",
+    "在 QuickDoc 中预览并编辑当前论文",
+    "打开 QuickDoc 查看跨项目文档"
+  ]
+}
