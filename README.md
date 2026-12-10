@@ -18,7 +18,8 @@ QuickDoc 运行在 Antigravity 2.0 右侧辅助面板（`SIDECAR_UI_ENTRYPOINT_A
   * **PDF / Markdown / HTML / 代码 / 媒体**：`.pdf`（离线 `pdf.js` 懒渲染与划词）、`.md`（排版 + 离线 KaTeX 公式 + 源码编辑）、`.html` / `.svg`（沙箱预览 + 源码编辑）、常见文本/配置/代码（高亮 + 编辑）、图片（缩放/旋转/底色切换）与音视频（Byte-Range 流式播放）。
 * **左侧贴边隐藏抽屉**：鼠标靠近文档区左侧边缘自动浮现极细展开按钮，点击向右浮层展开**章节大纲**（Word / Markdown / PDF）或**幻灯片缩略图**（PPT），平时零占宽。
 * **全可编辑格式 `Ctrl+H` 查找替换**：支持区分大小写（`Aa`）、逐项替换、全部替换，`.docx` 支持跨 Word Run 文本节点连续匹配与无损替换。
-* **原生官方引用联动**：划选文字浮现极简「引用」微胶囊，点击调用 Antigravity 官方 `window.sidecar.ui.addArtifactComment`，直接挂载到左侧官方对话输入提示栏。
+* **极简底部多段引用栏**：划选任意文档文字浮现「引用」微胶囊，支持单文档/跨文档连续叠加最多 12 条引用，在底部极简悬浮栏输入问题按 `Enter` 直发当前主对话（支持 `Shift+Enter` 换行，保存后「发给AI复核?」亦接入同一交互流）。
+* **一键系统默认软件打开 (`↗`)**：右上角支持直接唤起本机默认软件（Word / WPS / PowerPoint / Excel / PDF 阅读器等）打开当前文件，兼容中文路径、空格与特殊字符。
 * **防写坏保护 + 热刷新**：覆盖保存 Office 文档前自动留底最近 10 份备份至插件数据目录（不污染原文件夹）；`mtimeMs` 乐观锁防覆盖冲突；外部修改（AI 重生成或本机 Microsoft Office 编辑）1 秒内自动无感刷新。
 
 ---
@@ -37,8 +38,8 @@ QuickDoc 运行在 Antigravity 2.0 右侧辅助面板（`SIDECAR_UI_ENTRYPOINT_A
 
 离线整合包已内置全部 `node_modules` 依赖，无需联网或执行 `npm install`。
 
-1. 下载 `antigravity-quickdoc-v1.0.0-offline.zip`。
-2. 直接解压到 Antigravity 全局插件目录：
+1. 下载 `antigravity-quickdoc-v1.1.0-offline.zip`。
+2. 直接解压覆盖到 Antigravity 全局插件目录：
    * **Windows**：`%USERPROFILE%\.gemini\config\plugins\`
    * **macOS / Linux**：`~/.gemini/config/plugins/`
 3. 确认解压后的目录结构为**单层目录**（切勿嵌套两层同名文件夹）：
@@ -58,14 +59,14 @@ QuickDoc 运行在 Antigravity 2.0 右侧辅助面板（`SIDECAR_UI_ENTRYPOINT_A
 
 **Windows (PowerShell)**
 ```powershell
-git clone <your-repo-url> antigravity-quickdoc
+git clone https://github.com/hzltt9178/antigravity-quickdoc.git antigravity-quickdoc
 cd antigravity-quickdoc
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 **macOS / Linux (Bash)**
 ```bash
-git clone <your-repo-url> antigravity-quickdoc
+git clone https://github.com/hzltt9178/antigravity-quickdoc.git antigravity-quickdoc
 cd antigravity-quickdoc
 chmod +x ./install.sh && ./install.sh
 ```
@@ -93,6 +94,12 @@ chmod +x ./install.sh && ./install.sh
 
 * **Windows**：`powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`
 * **macOS / Linux**：`./uninstall.sh`
+
+---
+
+## 更新日志
+
+详见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ---
 
