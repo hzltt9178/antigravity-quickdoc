@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 
 /**
  * Microsoft Office COM -> PDF conversion.
@@ -18,33 +18,29 @@ import { spawn, spawnSync } from 'node:child_process';
  */
 
 const PS_EXE = 'powershell.exe';
-const PROBE_TIMEOUT_MS = 15000;
-const CONVERT_TIMEOUT_MS = 90000;
+const PROBE_TIMEOUT_MS = 4000;
+const CONVERT_TIMEOUT_MS = 45000;
 
-const PROBE_SCRIPT = String.raw`$ErrorActionPreference = 'SilentlyContinue'
-$result = @{ word = 0; ppt = 0; excel = 0 }
-try {
-  $w = New-Object -ComObject Word.Application
-  $result.word = 1
-  $w.Quit()
-  [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($w)
-} catch { }
-try {
-  $p = New-Object -ComObject PowerPoint.Application
-  $result.ppt = 1
-  $p.Quit()
-  [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($p)
-} catch { }
-try {
-  $e = New-Object -ComObject Excel.Application
-  $result.excel = 1
-  $e.Quit()
-  [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($e)
-} catch { }
-[GC]::Collect()
-[GC]::WaitForPendingFinalizers()
-$result | ConvertTo-Json -Compress
-`;
+function regKeyExists(keyPath) {
+  return new Promise((resolve) => {
+    execFile(
+      'reg.exe',
+      ['query', keyPath],
+      { windowsHide: true, timeout: PROBE_TIMEOUT_MS, maxBuffer: 64 * 1024 },
+      (err) => resolve(!err),
+    );
+  });
+}
+
+async function hasRegProgId(progId) {
+  if (process.platform !== 'win32') return false;
+  try {
+    if (await regKeyExists(`HKCR\\${progId}`)) return true;
+    return await regKeyExists(`HKLM\\SOFTWARE\\Classes\\${progId}`);
+  } catch {
+    return false;
+  }
+}
 
 const WORD_SCRIPT = String.raw`param(
   [Parameter(Mandatory=$true)][string]$SourcePath,
@@ -57,6 +53,7 @@ try {
   $app = New-Object -ComObject Word.Application
   $app.Visible = $false
   $app.DisplayAlerts = 0
+  try { $app.AutomationSecurity = 3 } catch { }
   $doc = $app.Documents.Open($SourcePath, $false, $true, $false)
   $doc.ExportAsFixedFormat($OutputPath, 17)
   Write-Output 'OK'
@@ -79,8 +76,8 @@ $app = $null
 $pres = $null
 try {
   $app = New-Object -ComObject PowerPoint.Application
-  $app.Visible = 0
-  $pres = $app.Presentations.Open($SourcePath, $true, $false, $false)
+  try { $app.DisplayAlerts = 1 } catch { }
+  $pres = $app.Presentations.Open($SourcePath, -1, 0, 0)
   $pres.SaveAs($OutputPath, 32)
   Write-Output 'OK'
 } finally {
@@ -203,43 +200,25 @@ function runPowerShell(scriptPath, args, timeoutMs) {
 let capabilities = null;
 let detectionPromise = null;
 
-/** Detect available Office COM servers once and cache the result. */
+/** Detect available Office COM servers asynchronously via registry (never blocks event loop or launches Office). */
 async function detectCapabilities(force = false) {
   if (capabilities && !force) return capabilities;
-  if (detectionPromise) return detectionPromise;
-
-  detectionPromise = (async () => {
-    const script = writeTempScript(PROBE_SCRIPT);
-    try {
-      const result = await runPowerShell(script, [], PROBE_TIMEOUT_MS);
-      let parsed = {};
-      if (result.ok) {
-        const match = String(result.stdout || '').match(/\{[\s\S]*\}/);
-        if (match) {
-          try {
-            parsed = JSON.parse(match[0]);
-          } catch {
-            parsed = {};
-          }
-        }
-      }
-      capabilities = {
-        hasWordCom: Number(parsed.word) === 1,
-        hasPptCom: Number(parsed.ppt) === 1,
-        hasExcelCom: Number(parsed.excel) === 1,
-      };
-    } finally {
-      try {
-        fs.rmSync(script, { force: true });
-      } catch {
-        /* best effort */
-      }
-      detectionPromise = null;
-    }
+  if (detectionPromise && !force) return detectionPromise;
+  const run = (async () => {
+    const [hasWordCom, hasPptCom, hasExcelCom] = await Promise.all([
+      hasRegProgId('Word.Application'),
+      hasRegProgId('PowerPoint.Application'),
+      hasRegProgId('Excel.Application'),
+    ]);
+    capabilities = { hasWordCom, hasPptCom, hasExcelCom };
     return capabilities;
   })();
-
-  return detectionPromise;
+  detectionPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (detectionPromise === run) detectionPromise = null;
+  }
 }
 
 function appKindFor(filePath) {
