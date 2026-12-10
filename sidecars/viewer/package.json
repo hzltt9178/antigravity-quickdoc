@@ -1,6 +1,6 @@
 {
   "name": "antigravity-quickdoc-viewer",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "description": "Minimal cross-project document viewer & lossless editor sidecar for Antigravity 2.0",

@@ -110,18 +110,29 @@ function statSafe(filePath) {
   }
 }
 
-function serveFile(res, filePath, contentType, isHead = false) {
+function serveFile(req, res, filePath, contentType, isHead = false, cacheControl = 'no-cache') {
   const stat = statSafe(filePath);
   if (!stat) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end(isHead ? undefined : 'Not Found');
     return;
   }
+  const etag = `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+  if (req && req.headers && req.headers['if-none-match'] === etag) {
+    res.writeHead(304, {
+      ETag: etag,
+      'Cache-Control': cacheControl,
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end();
+    return;
+  }
   res.writeHead(200, {
     'Content-Type': contentType || contentTypeFor(filePath),
     'Content-Length': stat.size,
+    ETag: etag,
     'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': 'no-cache',
+    'Cache-Control': cacheControl,
   });
   if (isHead) {
     res.end();
@@ -273,10 +284,46 @@ function requirePath(res, url) {
   return result;
 }
 
+// Hard cap on concurrent SSE streams so legacy/cached clients can NEVER
+// saturate Chromium's 6-connection-per-origin HTTP/1.1 pool.
+const MAX_SSE_CLIENTS = 2;
+const activeSseClients = new Set();
+
 function serveSse(req, res, filePath) {
   let debounceTimer = null;
   let watcher = null;
   let closed = false;
+  let ping = null;
+
+  const cleanup = (endResponse = false) => {
+    if (closed) return;
+    closed = true;
+    activeSseClients.delete(client);
+    if (debounceTimer) clearTimeout(debounceTimer);
+    if (ping) clearInterval(ping);
+    if (watcher) {
+      try {
+        watcher.close();
+      } catch {
+        /* already closed */
+      }
+    }
+    if (endResponse && !res.writableEnded && !res.destroyed) {
+      try {
+        res.end();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const client = { close: () => cleanup(true) };
+  while (activeSseClients.size >= MAX_SSE_CLIENTS) {
+    const oldest = activeSseClients.values().next().value;
+    if (!oldest) break;
+    oldest.close();
+  }
+  activeSseClients.add(client);
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -291,7 +338,7 @@ function serveSse(req, res, filePath) {
     try {
       res.write(chunk);
     } catch {
-      cleanup();
+      cleanup(false);
     }
   };
   safeWrite(': connected\n\n');
@@ -317,25 +364,12 @@ function serveSse(req, res, filePath) {
     safeWrite(': watch unavailable\n\n');
   }
 
-  const ping = setInterval(() => {
+  ping = setInterval(() => {
     safeWrite(': ping\n\n');
   }, 25000);
 
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    if (debounceTimer) clearTimeout(debounceTimer);
-    clearInterval(ping);
-    if (watcher) {
-      try {
-        watcher.close();
-      } catch {
-        /* already closed */
-      }
-    }
-  };
-  req.on('close', cleanup);
-  res.on('close', cleanup);
+  req.on('close', () => cleanup(false));
+  res.on('close', () => cleanup(false));
 }
 
 function openWithDefaultApp(filePath) {
@@ -513,6 +547,85 @@ async function handleSidecarRoute(req, res, route) {
   fail(res, 404, 'NOT_FOUND', '未知的 sidecar 路由');
 }
 
+async function buildFileMeta(info, stat) {
+  const needsCom = info.kind === 'docx' || info.kind === 'pptx' || info.kind === 'office-pdf';
+  const capabilities = needsCom
+    ? await detectCapabilities()
+    : { hasWordCom: false, hasPptCom: false, hasExcelCom: false };
+  recordRecent(info);
+  return {
+    path: info.path,
+    name: info.name,
+    ext: info.ext,
+    kind: info.kind,
+    editable: editableFor(info.kind, info.ext),
+    exactPdfAvailable: exactPdfFor(info.kind, capabilities),
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    uri: pathToFileURL(info.path).href,
+  };
+}
+
+async function buildFileParse(info, stat) {
+  const base = {
+    kind: info.kind,
+    mtimeMs: stat.mtimeMs,
+    editable: editableFor(info.kind, info.ext),
+  };
+
+  if (info.kind === 'office-pdf') {
+    return {
+      ...base,
+      editable: false,
+      pdfUrl: `/api/office/pdf?path=${encodeURIComponent(info.path)}`,
+    };
+  }
+  if (info.kind === 'pdf' || info.kind === 'image' || info.kind === 'video' || info.kind === 'audio') {
+    return base;
+  }
+
+  // Protect against huge text files (> 5 MB)
+  const MAX_TEXT_BYTES = 5 * 1024 * 1024;
+  if ((info.kind === 'markdown' || info.kind === 'html' || info.kind === 'code') && stat.size > MAX_TEXT_BYTES) {
+    const fd = fs.openSync(info.path, 'r');
+    try {
+      const chunk = Buffer.alloc(512 * 1024);
+      const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, 0);
+      const content = chunk.subarray(0, bytesRead).toString('utf8') + '\n\n...（文件超过 5MB，已截断为只读预览；请点击右上角 ↗ 用外部程序打开）';
+      return { ...base, editable: false, truncated: true, content };
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  const buffer = fs.readFileSync(info.path);
+
+  if (info.kind === 'docx') {
+    const parsed = await parseDocx(buffer);
+    return { ...base, ...parsed };
+  }
+  if (info.kind === 'pptx') {
+    const parsed = await parsePptx(buffer);
+    return { ...base, ...parsed };
+  }
+  if (info.kind === 'sheet') {
+    const parsed = await parseSheet(buffer, info.ext);
+    return { ...base, ...parsed };
+  }
+  if (info.kind === 'markdown') {
+    const content = buffer.toString('utf8');
+    return { ...base, content, outline: markdownOutline(content) };
+  }
+  if (info.kind === 'html') {
+    return { ...base, content: buffer.toString('utf8') };
+  }
+  if (info.kind === 'code') {
+    const content = buffer.toString('utf8');
+    return { ...base, content, ...highlightCode(content, info.ext) };
+  }
+  return base;
+}
+
 async function handleApi(req, res, url) {
   const route = url.pathname;
 
@@ -528,25 +641,42 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  // ---------- GET /api/file/open (single round-trip meta + parse + recent) ----------
+  if (route === '/api/file/open' && req.method === 'GET') {
+    const info = requirePath(res, url);
+    if (!info) return;
+    const stat = statSafe(info.path);
+    if (!stat) return fail(res, 404, 'NOT_FOUND', '文件不存在');
+    const [meta, parse] = await Promise.all([
+      buildFileMeta(info, stat),
+      buildFileParse(info, stat),
+    ]);
+    ok(res, { meta, parse, recentFiles });
+    return;
+  }
+
+  // ---------- GET /api/file/stat (lightweight hot-reload check, zero held sockets) ----------
+  if (route === '/api/file/stat' && req.method === 'GET') {
+    const info = requirePath(res, url);
+    if (!info) return;
+    const stat = statSafe(info.path);
+    if (!stat) return fail(res, 404, 'NOT_FOUND', '文件不存在');
+    const lastSave = selfSaveTimes.get(info.path) || 0;
+    ok(res, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      selfSaved: Date.now() - lastSave < 1500,
+    });
+    return;
+  }
+
   // ---------- GET /api/file/meta ----------
   if (route === '/api/file/meta' && req.method === 'GET') {
     const info = requirePath(res, url);
     if (!info) return;
     const stat = statSafe(info.path);
     if (!stat) return fail(res, 404, 'NOT_FOUND', '文件不存在');
-    const capabilities = await detectCapabilities();
-    recordRecent(info);
-    ok(res, {
-      path: info.path,
-      name: info.name,
-      ext: info.ext,
-      kind: info.kind,
-      editable: editableFor(info.kind, info.ext),
-      exactPdfAvailable: exactPdfFor(info.kind, capabilities),
-      size: stat.size,
-      mtimeMs: stat.mtimeMs,
-      uri: pathToFileURL(info.path).href,
-    });
+    ok(res, await buildFileMeta(info, stat));
     return;
   }
 
@@ -623,74 +753,7 @@ async function handleApi(req, res, url) {
     if (!info) return;
     const stat = statSafe(info.path);
     if (!stat) return fail(res, 404, 'NOT_FOUND', '文件不存在');
-
-    const base = {
-      kind: info.kind,
-      mtimeMs: stat.mtimeMs,
-      editable: editableFor(info.kind, info.ext),
-    };
-
-    // Fast path: binary/streamed/COM-converted formats do NOT need readFileSync here!
-    if (info.kind === 'office-pdf') {
-      ok(res, {
-        ...base,
-        editable: false,
-        pdfUrl: `/api/office/pdf?path=${encodeURIComponent(info.path)}`,
-      });
-      return;
-    }
-    if (info.kind === 'pdf' || info.kind === 'image' || info.kind === 'video' || info.kind === 'audio') {
-      ok(res, base);
-      return;
-    }
-
-    // Protect against huge text files (> 5 MB)
-    const MAX_TEXT_BYTES = 5 * 1024 * 1024;
-    if ((info.kind === 'markdown' || info.kind === 'html' || info.kind === 'code') && stat.size > MAX_TEXT_BYTES) {
-      const fd = fs.openSync(info.path, 'r');
-      try {
-        const chunk = Buffer.alloc(512 * 1024);
-        const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, 0);
-        const content = chunk.subarray(0, bytesRead).toString('utf8') + '\n\n...（文件超过 5MB，已截断为只读预览；请点击右上角 ↗ 用外部程序打开）';
-        ok(res, { ...base, editable: false, truncated: true, content });
-      } finally {
-        fs.closeSync(fd);
-      }
-      return;
-    }
-
-    const buffer = fs.readFileSync(info.path);
-
-    if (info.kind === 'docx') {
-      const parsed = await parseDocx(buffer);
-      ok(res, { ...base, ...parsed });
-      return;
-    }
-    if (info.kind === 'pptx') {
-      const parsed = await parsePptx(buffer);
-      ok(res, { ...base, ...parsed });
-      return;
-    }
-    if (info.kind === 'sheet') {
-      const parsed = await parseSheet(buffer, info.ext);
-      ok(res, { ...base, ...parsed });
-      return;
-    }
-    if (info.kind === 'markdown') {
-      const content = buffer.toString('utf8');
-      ok(res, { ...base, content, outline: markdownOutline(content) });
-      return;
-    }
-    if (info.kind === 'html') {
-      ok(res, { ...base, content: buffer.toString('utf8') });
-      return;
-    }
-    if (info.kind === 'code') {
-      const content = buffer.toString('utf8');
-      ok(res, { ...base, content, ...highlightCode(content, info.ext) });
-      return;
-    }
-    ok(res, base);
+    ok(res, await buildFileParse(info, stat));
     return;
   }
 
@@ -705,7 +768,7 @@ async function handleApi(req, res, url) {
       fail(res, 503, result.code || 'CONVERT_FAILED', result.error || 'Office 转换失败');
       return;
     }
-    serveFile(res, result.pdfPath, 'application/pdf');
+    serveFile(req, res, result.pdfPath, 'application/pdf');
     return;
   }
 
@@ -927,15 +990,15 @@ const server = http.createServer(async (req, res) => {
   const isHead = req.method === 'HEAD';
 
   if (route === '/' || route === '/index.html' || route === '/viewer' || route === '/viewer/') {
-    serveFile(res, path.join(ROOT, 'public', 'index.html'), 'text/html; charset=utf-8', isHead);
+    serveFile(req, res, path.join(ROOT, 'public', 'index.html'), 'text/html; charset=utf-8', isHead, 'no-cache');
     return;
   }
   if (route === '/app.js') {
-    serveFile(res, path.join(ROOT, 'public', 'app.js'), 'application/javascript; charset=utf-8', isHead);
+    serveFile(req, res, path.join(ROOT, 'public', 'app.js'), 'application/javascript; charset=utf-8', isHead, 'no-cache');
     return;
   }
   if (route === '/style.css') {
-    serveFile(res, path.join(ROOT, 'public', 'style.css'), 'text/css; charset=utf-8', isHead);
+    serveFile(req, res, path.join(ROOT, 'public', 'style.css'), 'text/css; charset=utf-8', isHead, 'no-cache');
     return;
   }
   if (route === '/preload.js') {
@@ -950,12 +1013,12 @@ const server = http.createServer(async (req, res) => {
       res.end(isHead ? undefined : body);
       return;
     }
-    serveFile(res, file, 'application/javascript; charset=utf-8', isHead);
+    serveFile(req, res, file, 'application/javascript; charset=utf-8', isHead, 'no-cache');
     return;
   }
 
   if (Object.prototype.hasOwnProperty.call(VENDOR_FILES, route)) {
-    serveFile(res, path.join(ROOT, VENDOR_FILES[route]), contentTypeFor(VENDOR_FILES[route]), isHead);
+    serveFile(req, res, path.join(ROOT, VENDOR_FILES[route]), contentTypeFor(VENDOR_FILES[route]), isHead, 'public, max-age=86400');
     return;
   }
 
@@ -971,7 +1034,7 @@ const server = http.createServer(async (req, res) => {
         fail(res, 400, 'BAD_ASSET', '非法的资源名称');
         return;
       }
-      serveFile(res, path.join(directory, name), contentTypeFor(name), isHead);
+      serveFile(req, res, path.join(directory, name), contentTypeFor(name), isHead, 'public, max-age=86400');
       return;
     }
   }
@@ -980,8 +1043,13 @@ const server = http.createServer(async (req, res) => {
   res.end('Not Found');
 });
 
+server.keepAliveTimeout = 15000;
+server.headersTimeout = 20000;
+
 server.listen(PORT, '127.0.0.1', () => {
   const address = server.address();
   const port = address && typeof address === 'object' ? address.port : PORT;
   process.stdout.write(`READY http://127.0.0.1:${port}\n`);
+  // Warm Office COM registry probe asynchronously in background
+  detectCapabilities().catch(() => {});
 });
