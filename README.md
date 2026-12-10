@@ -38,7 +38,7 @@ QuickDoc 运行在 Antigravity 2.0 右侧辅助面板（`SIDECAR_UI_ENTRYPOINT_A
 
 离线整合包已内置全部 `node_modules` 依赖，无需联网或执行 `npm install`。
 
-1. 下载 `antigravity-quickdoc-v1.1.0-offline.zip`。
+1. 下载 `antigravity-quickdoc-v1.1.1-offline.zip`。
 2. 直接解压覆盖到 Antigravity 全局插件目录：
    * **Windows**：`%USERPROFILE%\.gemini\config\plugins\`
    * **macOS / Linux**：`~/.gemini/config/plugins/`

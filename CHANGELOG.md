@@ -2,6 +2,17 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/) 语义化版本规范。
 
+## [1.1.1] - 2026-12-11
+
+### Fixed
+- **彻底修复多标签/多会话下打开文件无限转圈卡死问题**：定位根因为 Antigravity 后台保活多个侧边栏标签页，导致每个标签常驻的 `/api/file/watch` SSE 长连接占满 Chromium 单源 6 条 HTTP/1.1 连接上限，阻塞新标签加载首屏 HTML。现已改为零常驻连接的轻量 `GET /api/file/stat` 按需轮询（通过 `ResizeObserver` + `visibilitychange` 精确识别被 CSS 隐藏的后台标签并完全暂停轮询、切回瞬间触发检测），并对兼容 SSE 路由增加全局最大 2 连接 FIFO 自动淘汰保护。
+
+### Changed
+- **大幅优化打开文件速度与稳定性**：新增单次往返合并接口 `GET /api/file/open`（将打开文档的网络往返从 3 次压缩至 1 次，非 Office 格式跳过 COM 检测）；Office 注册表能力探测改为异步非阻塞并在启动后后台预热；`/vendor/*` 静态库启用 `ETag` / `304` 与强缓存；相对路径工作区解析增加 1.5s 超时防挂起。
+- **补充压测与缓存用例**：`smoke.test.mjs` 新增 `/api/file/open`、`/api/file/stat`、`ETag 304`、SSE 超限淘汰与 12 路并发打开压力测试。
+
+---
+
 ## [1.1.0] - 2026-12-11
 
 ### Added
