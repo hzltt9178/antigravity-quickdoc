@@ -77,8 +77,6 @@ function getBlockedDirs() {
     );
   }
   dirs.push(
-    path.join(HOME, '.gemini', 'config'),
-    path.join(ag, 'brain'),
     path.join(ag, 'lib'),
     path.join(ag, 'plugin_bin'),
     path.join(ag, 'plugin_data'),
@@ -127,11 +125,29 @@ function kindOf(ext) {
   return KIND_BY_EXT.get(lower(ext)) || null;
 }
 
+const BRAIN_DIR = comparable(path.join(HOME, '.gemini', 'antigravity', 'brain'));
+const CONFIG_DIR = comparable(path.join(HOME, '.gemini', 'config'));
+const CONFIG_ALLOWED_SUBDIRS = ['plugins', 'skills', 'rules', 'workflows'].map(
+  (sub) => `${CONFIG_DIR}/${sub}`,
+);
+
 function isBlockedPath(candidate) {
   const value = comparable(candidate);
   if (!value) return true;
   for (const blocked of BLOCKED_DIRS) {
     if (value === blocked || value.startsWith(blocked + '/')) return true;
+  }
+  // Inside ~/.gemini/config/, block sensitive config files (config.json, mcp_config.json, etc.)
+  // and internal runtime dirs, while allowing user plugins/skills/rules/workflows workspaces.
+  if (CONFIG_DIR && (value === CONFIG_DIR || value.startsWith(CONFIG_DIR + '/'))) {
+    const allowed = CONFIG_ALLOWED_SUBDIRS.some(
+      (dir) => value === dir || value.startsWith(dir + '/'),
+    );
+    if (!allowed) return true;
+  }
+  // Inside brain/, allow user-facing artifacts (e.g. .md/.docx/.png) but block internal .system_generated logs
+  if (BRAIN_DIR && value.startsWith(BRAIN_DIR + '/') && value.includes('/.system_generated')) {
+    return true;
   }
   return false;
 }
