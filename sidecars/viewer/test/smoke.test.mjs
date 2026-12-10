@@ -191,22 +191,51 @@ async function run() {
     });
     assert.equal(openBlocked.status, 400, 'Blocked exe should return 400');
 
-    console.log('4. Testing Markdown parse & save & conflict detection...');
+    console.log('4. Testing Markdown open/stat/parse/save, ETag, SSE cap & concurrency...');
     const mdPath = path.join(TEST_DIR, 'sample.md');
     fs.writeFileSync(mdPath, '# 标题一\n\n第一段内容。\n', 'utf8');
+    // Test combined single round-trip /api/file/open
+    const mdOpen = await (await fetch(baseUrl + '/api/file/open?path=' + encodeURIComponent(pathToFileURL(mdPath).href), { headers: authHeaders })).json();
+    assert.equal(mdOpen.ok, true, '/api/file/open with file:// URI should succeed');
+    assert.equal(mdOpen.meta.kind, 'markdown');
+    assert.equal(mdOpen.parse.outline.length, 1);
+    assert.ok(Array.isArray(mdOpen.recentFiles), '/api/file/open should return recentFiles');
+    // Test lightweight /api/file/stat
+    const mdStat = await (await fetch(baseUrl + '/api/file/stat?path=' + encodeURIComponent(mdPath), { headers: authHeaders })).json();
+    assert.equal(mdStat.ok, true);
+    assert.equal(mdStat.mtimeMs, mdOpen.meta.mtimeMs);
+    assert.equal(mdStat.selfSaved, false);
+    // Test ETag 304 caching on vendor asset
+    const vendor1 = await fetch(baseUrl + '/vendor/marked.min.js');
+    assert.equal(vendor1.status, 200);
+    const etag = vendor1.headers.get('etag');
+    assert.ok(etag, 'Vendor asset should include ETag');
+    const vendor304 = await fetch(baseUrl + '/vendor/marked.min.js', { headers: { 'If-None-Match': etag } });
+    assert.equal(vendor304.status, 304, 'Matching ETag should return 304');
+    // Test legacy routes still work
     const mdMeta = await (await fetch(baseUrl + '/api/file/meta?path=' + encodeURIComponent(pathToFileURL(mdPath).href), { headers: authHeaders })).json();
     assert.equal(mdMeta.ok, true, 'file:// URI should be accepted');
     assert.equal(mdMeta.kind, 'markdown');
     const mdParse = await (await fetch(baseUrl + '/api/file/parse?path=' + encodeURIComponent(mdPath), { headers: authHeaders })).json();
     assert.equal(mdParse.ok, true);
     assert.equal(mdParse.outline.length, 1);
-    const sseCtrl = new AbortController();
-    const sseRes = await fetch(baseUrl + '/api/file/watch?path=' + encodeURIComponent(mdPath), {
-      headers: authHeaders,
-      signal: sseCtrl.signal,
-    });
-    assert.equal(sseRes.status, 200, 'SSE /api/file/watch should return 200');
-    sseCtrl.abort();
+    // Test SSE cap eviction + concurrent open stress (must never stall)
+    const sseCtrls = [new AbortController(), new AbortController(), new AbortController()];
+    const sse1 = await fetch(baseUrl + '/api/file/watch?path=' + encodeURIComponent(mdPath), { headers: authHeaders, signal: sseCtrls[0].signal });
+    const sse2 = await fetch(baseUrl + '/api/file/watch?path=' + encodeURIComponent(mdPath), { headers: authHeaders, signal: sseCtrls[1].signal });
+    const sse3 = await fetch(baseUrl + '/api/file/watch?path=' + encodeURIComponent(mdPath), { headers: authHeaders, signal: sseCtrls[2].signal });
+    assert.equal(sse1.status, 200);
+    assert.equal(sse2.status, 200);
+    assert.equal(sse3.status, 200);
+    // sse1 should be cleanly evicted by server (MAX_SSE_CLIENTS = 2) so reading to EOF resolves promptly
+    const sse1Text = await sse1.text();
+    assert.ok(sse1Text.includes(': connected'), 'Oldest SSE stream should flush connected and close on eviction');
+    // 12 concurrent file opens while SSE active must all finish promptly
+    const burst = await Promise.all(Array.from({ length: 12 }, (_, i) =>
+      fetch(baseUrl + (i % 2 === 0 ? '/' : '/api/file/open?path=' + encodeURIComponent(mdPath)), { headers: authHeaders })
+    ));
+    for (const r of burst) assert.equal(r.status, 200, 'Concurrent open request must return 200');
+    sseCtrls.forEach((c) => c.abort());
     const mdSave = await (await fetch(baseUrl + '/api/file/save', {
       method: 'POST',
       headers: { ...authHeaders, 'Content-Type': 'application/json' },
