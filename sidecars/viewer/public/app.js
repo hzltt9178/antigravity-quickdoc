@@ -5,7 +5,23 @@
   // ------------------------------------------------------------------
   // basics
   // ------------------------------------------------------------------
-  var TOKEN = new URLSearchParams(location.search).get('token') || '';
+  function getSidecarSearch() {
+    if (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__) {
+      var raw = window.__ANTIGRAVITY_SIDECAR_SEARCH__;
+      return raw.charAt(0) === '?' ? raw : '?' + raw;
+    }
+    return location.search || '';
+  }
+  var SIDECAR_CFG = (function () {
+    var injected = (typeof window.__ANTIGRAVITY_SIDECAR_CONFIG__ === 'object' && window.__ANTIGRAVITY_SIDECAR_CONFIG__)
+      ? window.__ANTIGRAVITY_SIDECAR_CONFIG__ : null;
+    var params = new URLSearchParams(getSidecarSearch());
+    return {
+      token: (injected && typeof injected.token === 'string' ? injected.token : '') || params.get('token') || '',
+      conversationId: (injected && typeof injected.conversationId === 'string' ? injected.conversationId : '') || params.get('conversationId') || ''
+    };
+  })();
+  var TOKEN = SIDECAR_CFG.token;
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
   var ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -13,9 +29,9 @@
   var norm = function (v) { return String(v == null ? '' : v).replace(/\s+/g, ''); };
 
   var state = {
-    info: {}, recent: [], path: '', meta: null, parse: null,
+    info: {}, recent: [], path: '', meta: null, parse: null, openSeq: 0,
     baseMtimeMs: 0, baseContent: '', content: '', baseSheetsJson: '',
-    sheets: null, currentSheet: 0,
+    sheets: null, currentSheet: 0, sheetRowLimit: 500,
     mode: 'preview', variant: 'fast', sourceMode: false,
     dirty: false, edits: new Map(), noteEdits: new Map(),
     zoom: 1, rotate: 0, bgIndex: 0,
@@ -23,7 +39,8 @@
     drawerOpen: false, sse: null, savedDiff: null, morphing: false, morphTimer: 0,
     toastTimer: 0, findTerm: '', findMatches: [], findIndex: 0,
     findReplaceOpen: false, findCaseSensitive: false,
-    quoteText: '', switchItems: [], switchIndex: 0,
+    quoteText: '', quoteLockUntil: 0, quotes: [], quoteNextId: 1, quoteSending: false,
+    switchItems: [], switchIndex: 0,
     mdBlocks: null, theme: 'light', mediaQuery: null, zoomTimer: 0
   };
 
@@ -43,15 +60,28 @@
     if (TOKEN) h['x-sidecar-token'] = TOKEN;
     return h;
   }
-  async function apiGet(url) {
-    var r = await fetch(withToken(url), { headers: headers(), cache: 'no-store' });
-    var body = {};
-    try { body = await r.json(); } catch (e) { /* empty */ }
-    if (!r.ok) {
-      var e1 = new Error(body.error || ('HTTP ' + r.status));
-      e1.status = r.status; e1.body = body; throw e1;
+  async function apiGet(url, timeoutMs) {
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 20000) : 0;
+    try {
+      var r = await fetch(withToken(url), {
+        headers: headers(),
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      var body = {};
+      try { body = await r.json(); } catch (e) { /* empty */ }
+      if (!r.ok) {
+        var e1 = new Error(body.error || ('HTTP ' + r.status));
+        e1.status = r.status; e1.body = body; throw e1;
+      }
+      return body;
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw new Error('加载超时，请重试或用系统默认应用打开');
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return body;
   }
   async function apiPost(url, payload) {
     var r = await fetch(withToken(url), {
@@ -92,35 +122,24 @@
     });
   }
 
-  function copyText(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).catch(function () { fallbackCopy(text); });
-    } else fallbackCopy(text);
-  }
-  function fallbackCopy(text) {
-    var ta = document.createElement('textarea');
-    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-    document.body.appendChild(ta); ta.select();
-    try { document.execCommand('copy'); } catch (e) { /* ignore */ }
-    document.body.removeChild(ta);
-  }
   function toast(msg) {
     var t = $('#tbToast');
     if (!t) return;
     t.textContent = msg;
     t.classList.remove('hidden');
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(function () { t.classList.add('hidden'); }, 1800);
+    state.toastTimer = setTimeout(function () { t.classList.add('hidden'); }, 2800);
   }
-  function sdkComment(payload) {
+  function resolveConversationId() {
     try {
-      var ui = window.sidecar && window.sidecar.ui;
-      if (ui && typeof ui.addArtifactComment === 'function') {
-        ui.addArtifactComment(payload);
-        return true;
-      }
-    } catch (e) { /* fall through */ }
-    return false;
+      var s = window.sidecar;
+      var id = (s && s.conversationId) ||
+        (s && typeof s.getConversationId === 'function' && s.getConversationId()) ||
+        SIDECAR_CFG.conversationId || '';
+      return typeof id === 'string' ? id : '';
+    } catch (e) {
+      return SIDECAR_CFG.conversationId || '';
+    }
   }
 
   // ------------------------------------------------------------------
@@ -194,10 +213,10 @@
   function toolsHtml(kind) {
     var h = '';
     if (kind === 'image') {
-      h += '<button data-tool="rotate" title="旋转">↻</button>';
-      h += '<button data-tool="bg" title="切换背景">◐</button>';
+      h += '<button type="button" data-tool="rotate" title="旋转">↻</button>';
+      h += '<button type="button" data-tool="bg" title="切换背景">◐</button>';
     }
-    h += '<button data-tool="external" title="用系统默认应用打开">↗</button>';
+    h += '<button type="button" data-tool="external" title="用系统默认应用打开">↗</button>';
     return h;
   }
   function renderTopBar() {
@@ -308,7 +327,15 @@
   }
   function showError(err) {
     var msg = (err && err.message) || '打开失败';
-    $('#doc').innerHTML = '<div class="err">' + esc(msg) + '</div>';
+    var code = err && err.body && err.body.code;
+    var blocked = code === 'BLOCKED_PATH' || code === 'BLOCKED_EXTENSION';
+    var actions = state.path
+      ? '<div style="margin-top:12px;display:flex;gap:8px;justify-content:center">' +
+        '<button type="button" class="find-action" id="errRetry">重试</button>' +
+        (blocked ? '' : '<button type="button" class="find-action" data-tool="external">用系统默认应用打开 ↗</button>') +
+        '</div>'
+      : '';
+    $('#doc').innerHTML = '<div class="err">' + esc(msg) + actions + '</div>';
   }
   function resetState(path) {
     closeSSE();
@@ -316,7 +343,7 @@
     hideNotice(); closeFind(); closeSwitcher(); closeDrawer(); hideQuote();
     state.path = path; state.meta = null; state.parse = null;
     state.baseMtimeMs = 0; state.baseContent = ''; state.content = '';
-    state.baseSheetsJson = ''; state.sheets = null; state.currentSheet = 0;
+    state.baseSheetsJson = ''; state.sheets = null; state.currentSheet = 0; state.sheetRowLimit = 500;
     state.mode = 'preview'; state.variant = 'fast'; state.sourceMode = false;
     state.dirty = false; state.edits.clear(); state.noteEdits.clear();
     state.zoom = 1; state.rotate = 0; state.bgIndex = 0;
@@ -327,16 +354,40 @@
     $('#doc').innerHTML = '';
     $('#scroll').scrollTop = 0;
   }
-  async function openFile(path, opts) {
+  async function resolveMaybeRelativePath(p) {
+    if (!p) return '';
+    if (/^([A-Za-z]:[\\/]|\\\\|\/)/.test(p)) return p;
+    try {
+      var s = window.sidecar;
+      if (s && typeof s.getWorkspaceUris === 'function') {
+        var uris = await s.getWorkspaceUris();
+        if (Array.isArray(uris) && uris.length) {
+          var base = normalizeIncomingPath(String(uris[0] || '')).replace(/[\\/]+$/, '');
+          if (base) return base + '\\' + p.replace(/^[\\/]+/, '').replace(/\//g, '\\');
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return p;
+  }
+  async function openFile(rawPath, opts) {
     opts = opts || {};
+    var seq = ++state.openSeq;
+    var path = await resolveMaybeRelativePath(normalizeIncomingPath(rawPath));
+    if (seq !== state.openSeq) return;
+    if (!path) { showEmpty(); return; }
     resetState(path);
     showLoading();
+    renderTopBar();
     try {
-      var meta = await apiGet('/api/file/meta?path=' + encodeURIComponent(path));
+      var meta = await apiGet('/api/file/meta?path=' + encodeURIComponent(path), 15000);
+      if (seq !== state.openSeq) return;
       state.meta = meta;
+      state.path = meta.path || path;
       state.baseMtimeMs = meta.mtimeMs;
-      var parse = await apiGet('/api/file/parse?path=' + encodeURIComponent(path));
+      var parse = await apiGet('/api/file/parse?path=' + encodeURIComponent(state.path), 25000);
+      if (seq !== state.openSeq) return;
       state.parse = parse;
+      if (parse.editable === false) state.meta.editable = false;
       if (parse.kind === 'markdown' || parse.kind === 'html' || parse.kind === 'code') {
         state.baseContent = parse.content || '';
         state.content = state.baseContent;
@@ -348,9 +399,9 @@
         });
         state.baseSheetsJson = JSON.stringify(state.sheets);
       }
-      state.path = meta.path || path;
       renderTopBar();
       await renderDoc();
+      if (seq !== state.openSeq) return;
       renderSheetBar();
       buildDrawer();
       connectSSE();
@@ -359,6 +410,8 @@
         requestAnimationFrame(function () { $('#scroll').scrollTop = opts.scrollTop; });
       }
     } catch (e) {
+      if (seq !== state.openSeq) return;
+      renderTopBar();
       showError(e);
     }
   }
@@ -538,7 +591,7 @@
     doc.innerHTML = '<div class="pdf-wrap" id="pdfWrap"><div class="pdf-loading">正在加载 PDF…</div></div>';
     return loadPdfInto(rawUrl(), $('#pdfWrap'));
   }
-  async function loadPdfInto(url, container) {
+  async function loadPdfInto(url, container, timeoutMs) {
     state.pdfContainer = container;
     try {
       await loadScript('/vendor/pdf.min.js');
@@ -548,29 +601,55 @@
     }
     var lib = window.pdfjsLib;
     lib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js';
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 45000) : 0;
     try {
-      var resp = await fetch(url, { cache: 'no-store' });
+      var resp = await fetch(url, {
+        headers: headers(),
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined
+      });
       var ct = resp.headers.get('content-type') || '';
       if (!resp.ok || ct.indexOf('pdf') < 0) {
         var msg = '无法生成精确视图';
         try { var j = await resp.json(); msg = j.error || msg; } catch (e2) { /* ignore */ }
-        container.innerHTML = '<div class="err">' + esc(msg) + '</div>';
+        container.innerHTML = '<div class="err">' + esc(msg) +
+          '<div style="margin-top:12px"><button type="button" class="find-action" data-tool="external">用系统默认应用打开 ↗</button></div></div>';
         return;
       }
       var data = await resp.arrayBuffer();
-      var task = lib.getDocument({
-        data: data,
-        isEvalSupported: false,
-        cMapUrl: '/vendor/cmaps/',
-        cMapPacked: true,
-        standardFontDataUrl: '/vendor/standard_fonts/'
-      });
-      state.pdfTask = task;
-      var pdf = await task.promise;
+      var pdf = null;
+      try {
+        var task = lib.getDocument({
+          data: data.slice(0),
+          isEvalSupported: false,
+          cMapUrl: '/vendor/cmaps/',
+          cMapPacked: true,
+          standardFontDataUrl: '/vendor/standard_fonts/'
+        });
+        state.pdfTask = task;
+        pdf = await task.promise;
+      } catch (workerErr) {
+        // Fallback when strict WebView blocks WebWorker loading
+        var task2 = lib.getDocument({
+          data: data,
+          disableWorker: true,
+          isEvalSupported: false,
+          cMapUrl: '/vendor/cmaps/',
+          cMapPacked: true,
+          standardFontDataUrl: '/vendor/standard_fonts/'
+        });
+        state.pdfTask = task2;
+        pdf = await task2.promise;
+      }
       state.pdfDoc = pdf;
       renderPdfPages(container, pdf);
     } catch (e) {
-      container.innerHTML = '<div class="err">' + esc(e.message || 'PDF 加载失败') + '</div>';
+      var errMsg = (e && e.name === 'AbortError') ? 'PDF 加载或 Office 转换超时，请点击右上角 ↗ 用系统应用打开' : (e && e.message) || 'PDF 加载失败';
+      container.innerHTML = '<div class="err">' + esc(errMsg) +
+        '<div style="margin-top:12px"><button type="button" class="find-action" data-tool="external">用系统默认应用打开 ↗</button></div></div>';
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
   function renderPdfPages(container, pdf) {
@@ -821,23 +900,31 @@
   function renderSheet() {
     var doc = $('#doc');
     doc.classList.add('paper-mode');
-    doc.innerHTML = '<div class="paper sheet-wrap"><table class="sheet-table" id="sheetTable"></table></div>';
+    doc.innerHTML = '<div class="paper sheet-wrap"><table class="sheet-table" id="sheetTable"></table><div id="sheetMore"></div></div>';
     var sheet = state.sheets && state.sheets[state.currentSheet];
     if (!sheet) return;
+    var totalRows = sheet.rows.length;
+    var shownRows = Math.min(totalRows, state.sheetRowLimit || 500);
     var cols = 1;
-    sheet.rows.forEach(function (r) { cols = Math.max(cols, r.length); });
+    for (var ri = 0; ri < shownRows; ri++) cols = Math.max(cols, (sheet.rows[ri] || []).length);
+    var maxCols = Math.min(cols, 80);
     var html = '<thead><tr><th class="rownum"></th>';
-    for (var c = 0; c < cols; c++) html += '<th>' + colName(c) + '</th>';
+    for (var c = 0; c < maxCols; c++) html += '<th>' + colName(c) + '</th>';
     html += '</tr></thead><tbody>';
-    sheet.rows.forEach(function (row, r) {
+    for (var r = 0; r < shownRows; r++) {
+      var row = sheet.rows[r] || [];
       html += '<tr><td class="rownum">' + (r + 1) + '</td>';
-      for (var c = 0; c < cols; c++) {
-        html += '<td><div class="cell" data-r="' + r + '" data-c="' + c + '">' + esc(row[c] || '') + '</div></td>';
+      for (var c2 = 0; c2 < maxCols; c2++) {
+        html += '<td><div class="cell" data-r="' + r + '" data-c="' + c2 + '">' + esc(row[c2] || '') + '</div></td>';
       }
       html += '</tr>';
-    });
+    }
     html += '</tbody>';
     $('#sheetTable', doc).innerHTML = html;
+    var more = $('#sheetMore', doc);
+    if (totalRows > shownRows && more) {
+      more.innerHTML = '<div style="padding:12px;text-align:center"><button type="button" class="find-action" id="sheetLoadMore">加载更多行（已显示 ' + shownRows + ' / ' + totalRows + ' 行）</button></div>';
+    }
   }
   function inlineEditCell(el) {
     var r = +el.getAttribute('data-r'), c = +el.getAttribute('data-c');
@@ -1047,13 +1134,18 @@
   function sendDiffComment() {
     if (!state.meta) return;
     var text = formatDiff(state.savedDiff);
-    var ok = sdkComment({
-      uri: state.meta.uri,
-      pageTitle: state.meta.name + ' · 改动复核',
-      selection: text,
-      comment: '请复核以上改动'
+    addQuoteItem({
+      fileName: state.meta.name,
+      filePath: state.path,
+      text: text,
+      label: '改动复核'
     });
-    if (!ok) { copyText(text); toast('已复制改动摘要'); }
+    var inp = $('#quoteInput');
+    if (inp && !inp.value.trim()) {
+      inp.value = '请复核以上手动改动';
+      resizeQuoteInput();
+    }
+    toast('已加入底部引用栏，按 Enter 直接发给 AI 复核');
     clearTimeout(state.morphTimer);
     state.morphing = false; state.savedDiff = null;
     var s = $('#tbSave');
@@ -1062,13 +1154,160 @@
   }
 
   // ------------------------------------------------------------------
-  // quoting
+  // quoting & bottom multi-quote dock
   // ------------------------------------------------------------------
   function hideQuote() { $('#quotePill').classList.add('hidden'); }
+  function resizeQuoteInput() {
+    var inp = $('#quoteInput');
+    if (!inp) return;
+    inp.style.height = 'auto';
+    inp.style.height = Math.min(92, Math.max(26, inp.scrollHeight)) + 'px';
+  }
+  function renderQuoteDock() {
+    var dock = $('#quoteDock');
+    var chips = $('#quoteChips');
+    var clearBtn = $('#quoteClear');
+    var stage = $('#stage');
+    if (!dock || !chips) return;
+    if (!state.quotes.length) {
+      dock.classList.add('hidden');
+      if (stage) stage.classList.remove('with-quote-dock');
+      return;
+    }
+    var fileSet = new Set(state.quotes.map(function (q) { return q.filePath || q.fileName; }));
+    var multiFile = fileSet.size > 1;
+    chips.innerHTML = state.quotes.map(function (q) {
+      var singleLine = String(q.text || '').replace(/\s+/g, ' ').trim();
+      var shortText = singleLine.length > 40 ? singleLine.slice(0, 40) + '…' : singleLine;
+      var tip = (q.fileName ? q.fileName + '\n' : '') + q.text;
+      return '<span class="qd-chip" title="' + esc(tip) + '">' +
+        '<span class="qd-chip-mark">“</span>' +
+        (multiFile && q.fileName ? '<span class="qd-chip-file">' + esc(q.fileName) + '</span>' : '') +
+        '<span class="qd-chip-text">' + esc(shortText) + '</span>' +
+        '<button type="button" class="qd-chip-del" data-quote-del="' + q.id + '" title="移除">×</button>' +
+      '</span>';
+    }).join('');
+    if (clearBtn) clearBtn.classList.toggle('hidden', state.quotes.length < 2);
+    dock.classList.remove('hidden');
+    if (stage) stage.classList.add('with-quote-dock');
+    var sendBtn = $('#quoteSend');
+    if (sendBtn) {
+      sendBtn.disabled = !!state.quoteSending;
+      sendBtn.textContent = state.quoteSending ? '…' : '↑';
+    }
+  }
+  function addQuoteItem(item) {
+    var cleanText = String(item && item.text ? item.text : '').trim();
+    if (!cleanText) return false;
+    var dup = state.quotes.some(function (q) {
+      return q.filePath === (item.filePath || '') && q.text === cleanText;
+    });
+    if (dup) {
+      renderQuoteDock();
+      toast('该段文字已在引用栏中');
+      return false;
+    }
+    if (state.quotes.length >= 12) {
+      toast('引用栏最多暂存 12 条，请先发送或清理');
+      return false;
+    }
+    state.quotes.push({
+      id: state.quoteNextId++,
+      fileName: item.fileName || '',
+      filePath: item.filePath || '',
+      text: cleanText,
+      label: item.label || ''
+    });
+    renderQuoteDock();
+    requestAnimationFrame(function () {
+      var inp = $('#quoteInput');
+      if (inp) { resizeQuoteInput(); inp.focus(); }
+    });
+    return true;
+  }
+  function removeQuoteItem(id) {
+    state.quotes = state.quotes.filter(function (q) { return q.id !== id; });
+    renderQuoteDock();
+  }
+  function clearQuoteItems() {
+    state.quotes = [];
+    var inp = $('#quoteInput');
+    if (inp) { inp.value = ''; resizeQuoteInput(); }
+    renderQuoteDock();
+  }
+  function composeQuoteMessage(forSend) {
+    var quotes = state.quotes || [];
+    var inp = $('#quoteInput');
+    var prompt = inp ? inp.value.trim() : '';
+    var fileSet = new Set(quotes.map(function (q) { return q.filePath || q.fileName; }));
+    var parts = [];
+    if (quotes.length === 1) {
+      var q0 = quotes[0];
+      var header0 = q0.fileName
+        ? '关于文档 `' + q0.fileName + '`' + (q0.filePath ? '（`' + q0.filePath + '`）' : '') + ' 中的以下引用：'
+        : '引用以下文档内容：';
+      parts.push(header0);
+      parts.push('> ' + q0.text.replace(/\r?\n/g, '\n> '));
+    } else if (quotes.length > 1 && fileSet.size === 1) {
+      var first = quotes[0];
+      parts.push('关于文档 `' + first.fileName + '`' + (first.filePath ? '（`' + first.filePath + '`）' : '') + ' 中的以下 ' + quotes.length + ' 处引用：');
+      quotes.forEach(function (q, idx) {
+        parts.push('**引用 ' + (idx + 1) + '：**\n> ' + q.text.replace(/\r?\n/g, '\n> '));
+      });
+    } else {
+      parts.push('关于以下 ' + quotes.length + ' 处文档引用：');
+      quotes.forEach(function (q, idx) {
+        var meta = q.fileName ? '（`' + q.fileName + '`' + (q.filePath ? ' · `' + q.filePath + '`' : '') + '）' : '';
+        parts.push('**引用 ' + (idx + 1) + '**' + meta + '：\n> ' + q.text.replace(/\r?\n/g, '\n> '));
+      });
+    }
+    if (prompt) {
+      parts.push(prompt);
+    } else if (forSend) {
+      parts.push('请结合以上引用内容进行说明或处理。');
+    }
+    return parts.join('\n\n');
+  }
+  async function sendQuotesToChat() {
+    if (!state.quotes.length || state.quoteSending) return;
+    var composed = composeQuoteMessage(true);
+    var convId = resolveConversationId();
+    state.quoteSending = true;
+    renderQuoteDock();
+    try {
+      var s = window.sidecar;
+      if (s && s.agent && typeof s.agent.sendMessage === 'function' && convId) {
+        await s.agent.sendMessage(composed, convId);
+      } else {
+        await apiPost('/_sidecar/send-message', {
+          conversationId: convId,
+          message: composed
+        });
+      }
+      state.quotes = [];
+      var inp = $('#quoteInput');
+      if (inp) { inp.value = ''; resizeQuoteInput(); }
+      toast('✓ 已发送到当前对话');
+    } catch (err) {
+      var msg = (err && err.message) ? String(err.message) : '未知错误';
+      if (msg.charAt(0) === '{') {
+        try {
+          var parsed = JSON.parse(msg);
+          if (parsed && parsed.error) msg = String(parsed.error);
+        } catch (e2) { /* ignore */ }
+      }
+      if (msg.length > 60) msg = msg.slice(0, 60) + '…';
+      toast('发送失败：' + msg);
+    } finally {
+      state.quoteSending = false;
+      renderQuoteDock();
+    }
+  }
   function onSelectionChange() {
+    if (Date.now() < state.quoteLockUntil) return;
     if (!state.meta) { hideQuote(); return; }
     var ae = document.activeElement;
-    if (ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable)) { hideQuote(); return; }
+    if (ae && ae.id === 'quotePill') return;
     var sel = window.getSelection();
     if (!sel || sel.isCollapsed) { hideQuote(); return; }
     var text = (sel.toString() || '').trim();
@@ -1077,29 +1316,50 @@
     var node = range.commonAncestorContainer;
     var el = node.nodeType === 1 ? node : node.parentElement;
     if (!el || !$('#doc').contains(el)) { hideQuote(); return; }
+    if (ae && ae.id !== 'quoteInput' && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable)) { hideQuote(); return; }
     if (text.length > 4000) { hideQuote(); return; }
     var rect = range.getBoundingClientRect();
     if (!rect || (!rect.width && !rect.height)) { hideQuote(); return; }
     var pill = $('#quotePill');
-    pill.style.left = Math.max(30, rect.left + rect.width / 2) + 'px';
-    pill.style.top = Math.max(28, rect.top - 6) + 'px';
+    var stageRect = $('#stage').getBoundingClientRect();
+    var left = Math.max(36, Math.min(stageRect.width - 36, (rect.left - stageRect.left) + rect.width / 2));
+    var top = Math.max(36, (rect.top - stageRect.top) - 6);
+    pill.style.left = left + 'px';
+    pill.style.top = top + 'px';
     pill.classList.remove('hidden');
     state.quoteText = text;
   }
   function quoteSelection() {
-    if (!state.meta || !state.quoteText) return;
-    var ok = sdkComment({
-      uri: state.meta.uri,
-      pageTitle: state.meta.name,
-      selection: state.quoteText,
-      comment: ''
-    });
-    if (!ok) {
-      copyText('引用 ' + state.meta.name + '\n> ' + state.quoteText + '\n' + state.path);
-      toast('已复制引用到剪贴板');
+    var snippet = state.quoteText;
+    if (!snippet) {
+      try {
+        var sel = window.getSelection();
+        if (sel && !sel.isCollapsed) snippet = (sel.toString() || '').trim();
+      } catch (e) { /* ignore */ }
     }
+    if (!state.meta || !snippet) return;
+    var added = addQuoteItem({
+      fileName: state.meta.name,
+      filePath: state.path,
+      text: snippet
+    });
+    if (added) {
+      toast('已加入底部引用栏（共 ' + state.quotes.length + ' 条）');
+    }
+    state.quoteText = '';
     hideQuote();
     try { window.getSelection().removeAllRanges(); } catch (e) { /* ignore */ }
+  }
+  function triggerQuote(e) {
+    if (e && e.type === 'mousedown' && e.button !== 0) return;
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    var now = Date.now();
+    if (now < state.quoteLockUntil) return;
+    state.quoteLockUntil = now + 300;
+    quoteSelection();
   }
 
   // ------------------------------------------------------------------
@@ -1684,6 +1944,10 @@
         return;
       }
       if (t.closest('#btnEdit')) {
+        if (state.parse && state.parse.kind === 'markdown') {
+          state.sourceMode = true; state.mode = 'edit';
+          syncModeButtons(); renderMarkdown(); return;
+        }
         state.sourceMode = false;
         if (state.parse && state.parse.kind === 'sheet') { state.mode = 'edit'; syncModeButtons(); }
         else if (state.parse && VARIED_KINDS[state.parse.kind] && state.variant === 'office-pdf') {
@@ -1704,7 +1968,10 @@
       if (tool) {
         var which = tool.getAttribute('data-tool');
         if (which === 'external' && state.path) {
-          apiPost('/api/file/open-external', { path: state.path }).catch(function () { toast('打开失败'); });
+          toast('正在用系统默认应用打开…');
+          apiPost('/api/file/open-external', { path: state.path })
+            .then(function () { toast('已用系统默认应用打开'); })
+            .catch(function (err) { toast('打开失败：' + ((err && err.message) || '未知错误')); });
         } else if (which === 'rotate') {
           state.rotate = (state.rotate + 90) % 360; applyImageTransform();
         } else if (which === 'bg') {
@@ -1713,7 +1980,13 @@
         return;
       }
 
-      if (t.closest('#quotePill')) { quoteSelection(); return; }
+      if (t.closest('#errRetry') && state.path) { openFile(state.path); return; }
+      if (t.closest('#sheetLoadMore')) { state.sheetRowLimit += 1000; renderSheet(); return; }
+      if (t.closest('#quotePill')) { triggerQuote(e); return; }
+      var qDel = t.closest('[data-quote-del]');
+      if (qDel) { removeQuoteItem(+qDel.getAttribute('data-quote-del')); return; }
+      if (t.closest('#quoteClear')) { clearQuoteItems(); return; }
+      if (t.closest('#quoteSend')) { sendQuotesToChat(); return; }
       if (t.closest('#drawerHandle')) { toggleDrawer(); return; }
       var di = t.closest('[data-outline-i]');
       if (di) { drawerJump(+di.getAttribute('data-outline-i')); return; }
@@ -1752,6 +2025,21 @@
       if (sw) { var sp = sw.getAttribute('data-open'); closeSwitcher(); openFile(sp); }
     });
 
+    $('#quotePill').addEventListener('mousedown', triggerQuote);
+    var qInput = $('#quoteInput');
+    if (qInput) {
+      qInput.addEventListener('input', resizeQuoteInput);
+      qInput.addEventListener('keydown', function (e) {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          sendQuotesToChat();
+        } else if (e.key === 'Escape') {
+          e.stopPropagation();
+          qInput.blur();
+        }
+      });
+    }
     $('#doc').addEventListener('dblclick', onDocDblClick);
     $('#doc').addEventListener('input', onDocInput);
     $('#findInput').addEventListener('input', function () { runFind(this.value); });
@@ -1868,11 +2156,40 @@
   function normalizeIncomingPath(raw) {
     if (!raw || typeof raw !== 'string') return '';
     var s = raw.trim().replace(/^"|"$/g, '');
+    // Handle double-encoded percent sequences if host encoded an already-encoded path
+    for (var i = 0; i < 2; i++) {
+      if (/%[0-9A-Fa-f]{2}/.test(s) && (/^file%3A/i.test(s) || /%[0-9A-Fa-f]{2}/.test(s))) {
+        try {
+          var dec = decodeURIComponent(s);
+          if (dec === s) break;
+          s = dec;
+        } catch (e) { break; }
+      }
+    }
     if (/^file:\/\//i.test(s)) {
-      try { s = decodeURIComponent(s.replace(/^file:\/\//i, '')); } catch (e) { s = s.replace(/^file:\/\//i, ''); }
+      s = s.replace(/^file:\/\//i, '');
       if (/^\/[A-Za-z]:/.test(s)) s = s.slice(1);
     }
+    if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
     return s;
+  }
+  function extractInitialPath() {
+    var params = new URLSearchParams(getSidecarSearch());
+    var p = params.get('file') || params.get('path') || params.get('uri') ||
+      params.get('filePath') || params.get('fileUri') || params.get('target') || '';
+    if (!p && location.hash) {
+      var hp = new URLSearchParams(location.hash.replace(/^#/, ''));
+      p = hp.get('file') || hp.get('path') || hp.get('uri') || '';
+    }
+    if (!p) {
+      try {
+        var s = window.sidecar || {};
+        p = s.filePath || s.fileUri || s.file || s.initialFile ||
+          (typeof s.getFilePath === 'function' ? s.getFilePath() : '') ||
+          (typeof s.getFileUri === 'function' ? s.getFileUri() : '') || '';
+      } catch (e) { /* ignore */ }
+    }
+    return normalizeIncomingPath(p);
   }
 
   // ------------------------------------------------------------------
@@ -1882,19 +2199,36 @@
     detectTheme();
     watchTheme();
     initEvents();
-    try { state.info = await apiGet('/api/info') || {}; } catch (e) { state.info = {}; }
-    state.recent = (state.info.recentFiles || []).slice(0, 8);
-    var params = new URLSearchParams(location.search);
-    var p = normalizeIncomingPath(params.get('file') || params.get('path') || params.get('uri') || '');
+    // Never block initial file opening on /api/info!
+    apiGet('/api/info', 10000).then(function (info) {
+      state.info = info || {};
+      state.recent = (state.info.recentFiles || []).slice(0, 8);
+      if (!state.path) renderRecent();
+    }).catch(function () { state.info = {}; });
+
+    var onIncoming = function (fp) {
+      var np = normalizeIncomingPath(typeof fp === 'string' ? fp : (fp && (fp.path || fp.uri || fp.file || fp.filePath || fp.fileUri)));
+      if (np) openFile(np);
+    };
     try {
       var s = window.sidecar;
-      if (s && typeof s.onFileOpen === 'function') {
-        s.onFileOpen(function (fp) {
-          var np = normalizeIncomingPath(typeof fp === 'string' ? fp : (fp && (fp.path || fp.uri || fp.file)));
-          if (np) openFile(np);
-        });
-      }
+      if (s && typeof s.onFileOpen === 'function') s.onFileOpen(onIncoming);
+      if (s && typeof s.onOpenFile === 'function') s.onOpenFile(onIncoming);
     } catch (e) { /* ignore */ }
+    window.addEventListener('hashchange', function () {
+      var hp = extractInitialPath();
+      if (hp && hp !== state.path) openFile(hp);
+    });
+    window.addEventListener('pagehide', closeSSE);
+    window.addEventListener('beforeunload', closeSSE);
+    window.addEventListener('message', function (ev) {
+      var d = ev && ev.data;
+      if (d && typeof d === 'object' && (d.type === 'openFile' || d.type === 'fileOpen' || d.type === 'sidecar:openFile')) {
+        onIncoming(d.path || d.file || d.uri || d.filePath || d.fileUri);
+      }
+    });
+
+    var p = extractInitialPath();
     if (p) await openFile(p);
     else showEmpty();
   }

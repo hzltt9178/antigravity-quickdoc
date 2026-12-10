@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>QuickDoc</title>
+<script src="/preload.js"></script>
 <link rel="stylesheet" href="/style.css">
 <link id="hljsTheme" rel="stylesheet" href="/vendor/hljs-light.css">
 </head>
@@ -60,7 +61,18 @@
     </div>
 
     <div id="dropOverlay" class="drop-overlay hidden"><div class="drop-inner">松开以打开</div></div>
-    <div id="quotePill" class="quote-pill hidden">引用</div>
+    <button type="button" id="quotePill" class="quote-pill hidden">引用</button>
+
+    <section id="quoteDock" class="quote-dock hidden" aria-label="引用提问栏">
+      <div class="qd-chips-row">
+        <div id="quoteChips" class="qd-chips"></div>
+        <button type="button" id="quoteClear" class="qd-clear hidden" title="清空全部引用">清空</button>
+      </div>
+      <div class="qd-compose">
+        <textarea id="quoteInput" class="qd-input" rows="1" placeholder="针对引用提问，Enter 发送（Shift+Enter 换行）" autocomplete="off"></textarea>
+        <button type="button" id="quoteSend" class="qd-send" title="发送到当前对话 (Enter)" aria-label="发送到当前对话">↑</button>
+      </div>
+    </section>
   </main>
 
   <div id="switcher" class="switcher hidden">
@@ -71,7 +83,6 @@
     </div>
   </div>
 </div>
-<script src="/preload.js"></script>
 <script src="/app.js" defer></script>
 </body>
 </html>
