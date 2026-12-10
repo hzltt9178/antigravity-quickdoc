@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import hljs from 'highlight.js';
 
@@ -110,11 +110,11 @@ function statSafe(filePath) {
   }
 }
 
-function serveFile(res, filePath, contentType) {
+function serveFile(res, filePath, contentType, isHead = false) {
   const stat = statSafe(filePath);
   if (!stat) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not Found');
+    res.end(isHead ? undefined : 'Not Found');
     return;
   }
   res.writeHead(200, {
@@ -123,6 +123,10 @@ function serveFile(res, filePath, contentType) {
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'no-cache',
   });
+  if (isHead) {
+    res.end();
+    return;
+  }
   const stream = fs.createReadStream(filePath);
   stream.on('error', () => {
     try {
@@ -236,6 +240,14 @@ const HLJS_LANGUAGE = {
 
 function highlightCode(content, ext) {
   const language = HLJS_LANGUAGE[ext] || null;
+  const escapeHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  // Avoid blocking Node event loop on huge or minified files
+  if (content.length > 150 * 1024 || (!language && content.length > 40 * 1024)) {
+    return {
+      language: language || 'plaintext',
+      highlightedHtml: `<pre><code class="hljs">${escapeHtml(content)}</code></pre>`,
+    };
+  }
   try {
     const result = language && hljs.getLanguage(language)
       ? hljs.highlight(content, { language })
@@ -247,8 +259,7 @@ function highlightCode(content, ext) {
   } catch {
     return {
       language: language || 'plaintext',
-      highlightedHtml: `<pre><code class="hljs">${content
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</code></pre>`,
+      highlightedHtml: `<pre><code class="hljs">${escapeHtml(content)}</code></pre>`,
     };
   }
 }
@@ -263,6 +274,10 @@ function requirePath(res, url) {
 }
 
 function serveSse(req, res, filePath) {
+  let debounceTimer = null;
+  let watcher = null;
+  let closed = false;
+
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -270,11 +285,16 @@ function serveSse(req, res, filePath) {
     'X-Accel-Buffering': 'no',
     'X-Content-Type-Options': 'nosniff',
   });
-  res.write(': connected\n\n');
-
-  let debounceTimer = null;
-  let watcher = null;
-  let closed = false;
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  const safeWrite = (chunk) => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    try {
+      res.write(chunk);
+    } catch {
+      cleanup();
+    }
+  };
+  safeWrite(': connected\n\n');
 
   const notify = () => {
     if (closed) return;
@@ -282,7 +302,7 @@ function serveSse(req, res, filePath) {
     if (Date.now() - lastSave < 1500) return;
     const stat = statSafe(filePath);
     if (!stat) return;
-    res.write(`event: changed\ndata: ${JSON.stringify({ mtimeMs: stat.mtimeMs })}\n\n`);
+    safeWrite(`event: changed\ndata: ${JSON.stringify({ mtimeMs: stat.mtimeMs })}\n\n`);
   };
 
   const schedule = () => {
@@ -294,11 +314,11 @@ function serveSse(req, res, filePath) {
   try {
     watcher = fs.watch(filePath, { persistent: false }, schedule);
   } catch {
-    res.write(': watch unavailable\n\n');
+    safeWrite(': watch unavailable\n\n');
   }
 
   const ping = setInterval(() => {
-    if (!closed) res.write(': ping\n\n');
+    safeWrite(': ping\n\n');
   }, 25000);
 
   const cleanup = () => {
@@ -318,6 +338,181 @@ function serveSse(req, res, filePath) {
   res.on('close', cleanup);
 }
 
+function openWithDefaultApp(filePath) {
+  return new Promise((resolve, reject) => {
+    if (process.platform === 'win32') {
+      const psScript = [
+        '$ErrorActionPreference = "Stop"',
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+        'try {',
+        '  $psi = New-Object System.Diagnostics.ProcessStartInfo',
+        '  $psi.FileName = $env:QD_OPEN_PATH',
+        '  $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($env:QD_OPEN_PATH)',
+        '  $psi.UseShellExecute = $true',
+        '  [System.Diagnostics.Process]::Start($psi) | Out-Null',
+        '} catch [System.ComponentModel.Win32Exception] {',
+        '  if ($_.Exception.NativeErrorCode -eq 1155) {',
+        '    Start-Process -FilePath "rundll32.exe" -ArgumentList @("shell32.dll,OpenAs_RunDLL", $env:QD_OPEN_PATH)',
+        '  } else { throw }',
+        '}',
+      ].join('\n');
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+      let settled = false;
+      let stderr = '';
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+        {
+          env: { ...process.env, QD_OPEN_PATH: filePath },
+          windowsHide: true,
+          stdio: ['ignore', 'ignore', 'pipe'],
+        },
+      );
+      const timer = setTimeout(() => finish(null), 6000);
+      child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+      child.on('error', (err) => {
+        try {
+          const fallback = spawn('explorer.exe', [filePath], {
+            windowsHide: true,
+            detached: true,
+            stdio: 'ignore',
+          });
+          fallback.on('error', (e2) => finish(e2));
+          fallback.unref();
+          finish(null);
+        } catch (e2) {
+          finish(err || e2);
+        }
+      });
+      child.on('close', (code) => {
+        if (code === 0) finish(null);
+        else finish(new Error((stderr || '').trim() || `系统打开失败 (exit ${code})`));
+      });
+      return;
+    }
+
+    const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+    try {
+      const child = spawn(cmd, [filePath], { detached: true, stdio: 'ignore' });
+      child.on('error', (err) => reject(err));
+      child.unref();
+      resolve();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function isAgentApiAvailable() {
+  return Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+}
+
+function execAgentApi(args, { projectId } = {}) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env };
+    if (projectId) env.ANTIGRAVITY_PROJECT_ID = String(projectId);
+    const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
+    const file = exe || 'agentapi';
+    const execArgs = exe ? ['agentapi', ...args] : args;
+    execFile(
+      file,
+      execArgs,
+      {
+        encoding: 'utf8',
+        env,
+        windowsHide: true,
+        timeout: 15000,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = String(stderr || err.message || err).trim();
+          reject(new Error(detail || 'agentapi 调用失败'));
+          return;
+        }
+        const trimmed = String(stdout || '').trim();
+        if (!trimmed) {
+          resolve({});
+          return;
+        }
+        try {
+          resolve(JSON.parse(trimmed));
+        } catch {
+          resolve({ raw: trimmed });
+        }
+      },
+    );
+  });
+}
+
+function isValidConvId(id) {
+  return typeof id === 'string' && id.length > 0 && id.length <= 128 && !id.startsWith('-') && /^[A-Za-z0-9._:-]+$/.test(id);
+}
+
+async function handleSidecarRoute(req, res, route) {
+  let body = {};
+  try {
+    const raw = await readBody(req, 2 * 1024 * 1024);
+    body = raw ? JSON.parse(raw) : {};
+  } catch (error) {
+    fail(res, 400, 'BAD_REQUEST', `请求体不是合法 JSON: ${String(error && error.message ? error.message : error)}`);
+    return;
+  }
+
+  if (route === '/_sidecar/get-conversation-metadata') {
+    const convId = body && body.conversationId;
+    if (!isAgentApiAvailable() || !isValidConvId(convId)) {
+      json(res, 200, { response: {} });
+      return;
+    }
+    try {
+      const data = await execAgentApi(['get-conversation-metadata', convId]);
+      json(res, 200, data);
+    } catch (error) {
+      fail(res, 502, 'AGENTAPI_FAILED', String(error && error.message ? error.message : error));
+    }
+    return;
+  }
+
+  if (route === '/_sidecar/send-message') {
+    const convId = (body && body.conversationId) || process.env.ANTIGRAVITY_CONVERSATION_ID || '';
+    const message = typeof (body && body.message) === 'string' ? body.message : '';
+    const projectId = typeof (body && body.projectId) === 'string' ? body.projectId : '';
+    const title = typeof (body && body.title) === 'string' ? body.title : '';
+    if (!isAgentApiAvailable()) {
+      fail(res, 503, 'AGENTAPI_UNAVAILABLE', '当前未连接到 Antigravity 对话服务');
+      return;
+    }
+    if (!isValidConvId(convId)) {
+      fail(res, 400, 'MISSING_CONVERSATION', '当前面板未绑定对话 ID');
+      return;
+    }
+    if (!message.trim()) {
+      fail(res, 400, 'EMPTY_MESSAGE', '消息内容不能为空');
+      return;
+    }
+    try {
+      const args = ['send-message', '--as-user'];
+      if (title.trim()) args.push('--title', title.trim());
+      args.push(convId, message);
+      const data = await execAgentApi(args, { projectId });
+      json(res, 200, { ok: true, ...data });
+    } catch (error) {
+      fail(res, 502, 'SEND_FAILED', String(error && error.message ? error.message : error));
+    }
+    return;
+  }
+
+  fail(res, 404, 'NOT_FOUND', '未知的 sidecar 路由');
+}
+
 async function handleApi(req, res, url) {
   const route = url.pathname;
 
@@ -327,6 +522,7 @@ async function handleApi(req, res, url) {
     ok(res, {
       hasWordCom: capabilities.hasWordCom,
       hasPptCom: capabilities.hasPptCom,
+      hasAgentApi: isAgentApiAvailable(),
       recentFiles,
     });
     return;
@@ -433,6 +629,36 @@ async function handleApi(req, res, url) {
       mtimeMs: stat.mtimeMs,
       editable: editableFor(info.kind, info.ext),
     };
+
+    // Fast path: binary/streamed/COM-converted formats do NOT need readFileSync here!
+    if (info.kind === 'office-pdf') {
+      ok(res, {
+        ...base,
+        editable: false,
+        pdfUrl: `/api/office/pdf?path=${encodeURIComponent(info.path)}`,
+      });
+      return;
+    }
+    if (info.kind === 'pdf' || info.kind === 'image' || info.kind === 'video' || info.kind === 'audio') {
+      ok(res, base);
+      return;
+    }
+
+    // Protect against huge text files (> 5 MB)
+    const MAX_TEXT_BYTES = 5 * 1024 * 1024;
+    if ((info.kind === 'markdown' || info.kind === 'html' || info.kind === 'code') && stat.size > MAX_TEXT_BYTES) {
+      const fd = fs.openSync(info.path, 'r');
+      try {
+        const chunk = Buffer.alloc(512 * 1024);
+        const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, 0);
+        const content = chunk.subarray(0, bytesRead).toString('utf8') + '\n\n...（文件超过 5MB，已截断为只读预览；请点击右上角 ↗ 用外部程序打开）';
+        ok(res, { ...base, editable: false, truncated: true, content });
+      } finally {
+        fs.closeSync(fd);
+      }
+      return;
+    }
+
     const buffer = fs.readFileSync(info.path);
 
     if (info.kind === 'docx') {
@@ -462,14 +688,6 @@ async function handleApi(req, res, url) {
     if (info.kind === 'code') {
       const content = buffer.toString('utf8');
       ok(res, { ...base, content, ...highlightCode(content, info.ext) });
-      return;
-    }
-    if (info.kind === 'office-pdf') {
-      ok(res, {
-        ...base,
-        editable: false,
-        pdfUrl: `/api/office/pdf?path=${encodeURIComponent(info.path)}`,
-      });
       return;
     }
     ok(res, base);
@@ -602,14 +820,13 @@ async function handleApi(req, res, url) {
       fail(res, 400, info.code, info.error);
       return;
     }
+    const stat = statSafe(info.path);
+    if (!stat) {
+      fail(res, 404, 'NOT_FOUND', '文件不存在');
+      return;
+    }
     try {
-      const child = spawn(
-        'cmd.exe',
-        ['/c', 'start', '""', `"${info.path}"`],
-        { windowsHide: true, detached: true, stdio: 'ignore' },
-      );
-      child.on('error', () => {});
-      child.unref();
+      await openWithDefaultApp(info.path);
     } catch (error) {
       fail(res, 500, 'OPEN_FAILED', String(error && error.message ? error.message : error));
       return;
@@ -686,22 +903,39 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (route.startsWith('/_sidecar/') && req.method === 'POST') {
+    if (!authorized(url, req)) {
+      fail(res, 401, 'UNAUTHORIZED', 'token 无效');
+      return;
+    }
+    try {
+      await handleSidecarRoute(req, res, route);
+    } catch (error) {
+      if (!res.headersSent) {
+        fail(res, 500, 'INTERNAL', String(error && error.message ? error.message : error));
+      }
+    }
+    return;
+  }
+
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Method Not Allowed');
     return;
   }
 
-  if (route === '/' || route === '/index.html') {
-    serveFile(res, path.join(ROOT, 'public', 'index.html'), 'text/html; charset=utf-8');
+  const isHead = req.method === 'HEAD';
+
+  if (route === '/' || route === '/index.html' || route === '/viewer' || route === '/viewer/') {
+    serveFile(res, path.join(ROOT, 'public', 'index.html'), 'text/html; charset=utf-8', isHead);
     return;
   }
   if (route === '/app.js') {
-    serveFile(res, path.join(ROOT, 'public', 'app.js'), 'application/javascript; charset=utf-8');
+    serveFile(res, path.join(ROOT, 'public', 'app.js'), 'application/javascript; charset=utf-8', isHead);
     return;
   }
   if (route === '/style.css') {
-    serveFile(res, path.join(ROOT, 'public', 'style.css'), 'text/css; charset=utf-8');
+    serveFile(res, path.join(ROOT, 'public', 'style.css'), 'text/css; charset=utf-8', isHead);
     return;
   }
   if (route === '/preload.js') {
@@ -713,15 +947,15 @@ const server = http.createServer(async (req, res) => {
         'Content-Length': body.length,
         'X-Content-Type-Options': 'nosniff',
       });
-      res.end(body);
+      res.end(isHead ? undefined : body);
       return;
     }
-    serveFile(res, file, 'application/javascript; charset=utf-8');
+    serveFile(res, file, 'application/javascript; charset=utf-8', isHead);
     return;
   }
 
   if (Object.prototype.hasOwnProperty.call(VENDOR_FILES, route)) {
-    serveFile(res, path.join(ROOT, VENDOR_FILES[route]), contentTypeFor(VENDOR_FILES[route]));
+    serveFile(res, path.join(ROOT, VENDOR_FILES[route]), contentTypeFor(VENDOR_FILES[route]), isHead);
     return;
   }
 
@@ -737,7 +971,7 @@ const server = http.createServer(async (req, res) => {
         fail(res, 400, 'BAD_ASSET', '非法的资源名称');
         return;
       }
-      serveFile(res, path.join(directory, name), contentTypeFor(name));
+      serveFile(res, path.join(directory, name), contentTypeFor(name), isHead);
       return;
     }
   }
