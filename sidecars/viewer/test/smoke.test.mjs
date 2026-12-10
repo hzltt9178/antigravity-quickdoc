@@ -22,6 +22,9 @@ async function startServer() {
         ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
         ANTIGRAVITY_SIDECAR_UI_TOKEN: TOKEN,
         ANTIGRAVITY_EXECUTABLE_DATA_DIR: TEST_DATA_DIR,
+        ANTIGRAVITY_LS_ADDRESS: '',
+        ANTIGRAVITY_CSRF_TOKEN: '',
+        ANTIGRAVITY_AGENTAPI_EXE: '',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -138,11 +141,55 @@ async function run() {
     assert.equal(info.ok, true);
     console.log('   COM capabilities:', { hasWordCom: info.hasWordCom, hasPptCom: info.hasPptCom });
 
-    console.log('3. Checking path security (system path & exe blocked)...');
+    console.log('3. Checking path security (system path, config secrets & exe blocked; plugins allowed)...');
     const sysRes = await fetch(baseUrl + '/api/file/meta?path=' + encodeURIComponent('C:\\Windows\\win.ini'), { headers: authHeaders });
     assert.ok(sysRes.status >= 400, 'System path must be rejected');
+    const cfgSecretRes = await fetch(
+      baseUrl + '/api/file/meta?path=' + encodeURIComponent(path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json')),
+      { headers: authHeaders },
+    );
+    assert.ok(cfgSecretRes.status >= 400, '~/.gemini/config/mcp_config.json must be rejected');
+    const cfgSecretBody = await cfgSecretRes.json();
+    assert.equal(cfgSecretBody.code, 'BLOCKED_PATH', '~/.gemini/config/mcp_config.json must return BLOCKED_PATH');
+    const pluginDocPath = path.resolve(VIEWER_ROOT, '..', '..', 'README.md');
+    const pluginDocRes = await fetch(baseUrl + '/api/file/meta?path=' + encodeURIComponent(pluginDocPath), { headers: authHeaders });
+    assert.equal(pluginDocRes.status, 200, 'Plugin README.md under ~/.gemini/config/plugins must be allowed');
     const exeRes = await fetch(baseUrl + '/api/file/meta?path=' + encodeURIComponent(path.join(TEST_DIR, 'bad.exe')), { headers: authHeaders });
     assert.ok(exeRes.status >= 400, '.exe must be rejected');
+
+    console.log('3b. Checking /api/file/open-external validation & HEAD/SSE...');
+    const headRes = await fetch(baseUrl + '/', { method: 'HEAD' });
+    assert.equal(headRes.status, 200, 'HEAD / should return 200');
+    const metaStubRes = await fetch(baseUrl + '/_sidecar/get-conversation-metadata', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: 'test' }),
+    });
+    assert.equal(metaStubRes.status, 200, '/_sidecar/get-conversation-metadata should return 200');
+    const sendUnauth = await fetch(baseUrl + '/_sidecar/send-message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: 'test', message: 'hi' }),
+    });
+    assert.equal(sendUnauth.status, 401, '/_sidecar/send-message without token must return 401');
+    const sendBadConv = await fetch(baseUrl + '/_sidecar/send-message', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: '--flag', message: 'hi' }),
+    });
+    assert.ok(sendBadConv.status === 400 || sendBadConv.status === 503, 'Invalid convId or unavailable agentapi should reject');
+    const openMissing = await fetch(baseUrl + '/api/file/open-external', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: path.join(TEST_DIR, 'missing.md') }),
+    });
+    assert.equal(openMissing.status, 404, 'Missing file should return 404');
+    const openBlocked = await fetch(baseUrl + '/api/file/open-external', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: path.join(TEST_DIR, 'bad.exe') }),
+    });
+    assert.equal(openBlocked.status, 400, 'Blocked exe should return 400');
 
     console.log('4. Testing Markdown parse & save & conflict detection...');
     const mdPath = path.join(TEST_DIR, 'sample.md');
@@ -153,6 +200,13 @@ async function run() {
     const mdParse = await (await fetch(baseUrl + '/api/file/parse?path=' + encodeURIComponent(mdPath), { headers: authHeaders })).json();
     assert.equal(mdParse.ok, true);
     assert.equal(mdParse.outline.length, 1);
+    const sseCtrl = new AbortController();
+    const sseRes = await fetch(baseUrl + '/api/file/watch?path=' + encodeURIComponent(mdPath), {
+      headers: authHeaders,
+      signal: sseCtrl.signal,
+    });
+    assert.equal(sseRes.status, 200, 'SSE /api/file/watch should return 200');
+    sseCtrl.abort();
     const mdSave = await (await fetch(baseUrl + '/api/file/save', {
       method: 'POST',
       headers: { ...authHeaders, 'Content-Type': 'application/json' },
