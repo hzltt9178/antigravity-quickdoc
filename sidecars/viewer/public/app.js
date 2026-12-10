@@ -36,7 +36,8 @@
     dirty: false, edits: new Map(), noteEdits: new Map(),
     zoom: 1, rotate: 0, bgIndex: 0,
     outline: [], pdfDoc: null, pdfPages: [], pdfContainer: null, pdfTask: null,
-    drawerOpen: false, sse: null, savedDiff: null, morphing: false, morphTimer: 0,
+    drawerOpen: false, watchTimer: 0, watchInFlight: false, watchSeq: 0,
+    savedDiff: null, morphing: false, morphTimer: 0,
     toastTimer: 0, findTerm: '', findMatches: [], findIndex: 0,
     findReplaceOpen: false, findCaseSensitive: false,
     quoteText: '', quoteLockUntil: 0, quotes: [], quoteNextId: 1, quoteSending: false,
@@ -312,6 +313,7 @@
   // file lifecycle
   // ------------------------------------------------------------------
   function showEmpty() {
+    stopFileWatch();
     $('#empty').classList.remove('hidden');
     $('#doc').innerHTML = '';
     $('#drawer').classList.add('hidden');
@@ -338,7 +340,7 @@
     $('#doc').innerHTML = '<div class="err">' + esc(msg) + actions + '</div>';
   }
   function resetState(path) {
-    closeSSE();
+    stopFileWatch();
     clearTimeout(state.morphTimer); state.morphing = false; state.savedDiff = null;
     hideNotice(); closeFind(); closeSwitcher(); closeDrawer(); hideQuote();
     state.path = path; state.meta = null; state.parse = null;
@@ -360,7 +362,10 @@
     try {
       var s = window.sidecar;
       if (s && typeof s.getWorkspaceUris === 'function') {
-        var uris = await s.getWorkspaceUris();
+        var uris = await Promise.race([
+          s.getWorkspaceUris(),
+          new Promise(function (resolve) { setTimeout(function () { resolve([]); }, 1500); })
+        ]);
         if (Array.isArray(uris) && uris.length) {
           var base = normalizeIncomingPath(String(uris[0] || '')).replace(/[\\/]+$/, '');
           if (base) return base + '\\' + p.replace(/^[\\/]+/, '').replace(/\//g, '\\');
@@ -379,14 +384,18 @@
     showLoading();
     renderTopBar();
     try {
-      var meta = await apiGet('/api/file/meta?path=' + encodeURIComponent(path), 15000);
+      // Single round-trip endpoint returns meta + parse + recentFiles in one HTTP request
+      var opened = await apiGet('/api/file/open?path=' + encodeURIComponent(path), 25000);
       if (seq !== state.openSeq) return;
+      var meta = opened.meta || {};
+      var parse = opened.parse || {};
       state.meta = meta;
       state.path = meta.path || path;
       state.baseMtimeMs = meta.mtimeMs;
-      var parse = await apiGet('/api/file/parse?path=' + encodeURIComponent(state.path), 25000);
-      if (seq !== state.openSeq) return;
       state.parse = parse;
+      if (Array.isArray(opened.recentFiles)) {
+        state.recent = opened.recentFiles.slice(0, 8);
+      }
       if (parse.editable === false) state.meta.editable = false;
       if (parse.kind === 'markdown' || parse.kind === 'html' || parse.kind === 'code') {
         state.baseContent = parse.content || '';
@@ -404,8 +413,7 @@
       if (seq !== state.openSeq) return;
       renderSheetBar();
       buildDrawer();
-      connectSSE();
-      refreshRecent();
+      startFileWatch();
       if (opts.scrollTop != null) {
         requestAnimationFrame(function () { $('#scroll').scrollTop = opts.scrollTop; });
       }
@@ -419,13 +427,6 @@
     if (!state.path) return;
     var sc = $('#scroll').scrollTop;
     openFile(state.path, { scrollTop: sc });
-  }
-  function refreshRecent() {
-    apiGet('/api/info').then(function (info) {
-      state.info = info || {};
-      state.recent = (state.info.recentFiles || []).slice(0, 8);
-      renderRecent();
-    }).catch(function () { /* ignore */ });
   }
   function renderRecent() {
     var list = state.recent.slice(0, 5);
@@ -1860,31 +1861,77 @@
   }
 
   // ------------------------------------------------------------------
-  // hot reload
+  // hot reload (zero persistent HTTP/1.1 connections: visibility & layout-aware stat polling)
   // ------------------------------------------------------------------
-  function closeSSE() {
-    if (state.sse) { try { state.sse.close(); } catch (e) { /* ignore */ } state.sse = null; }
+  function isPaneVisible() {
+    if (document.hidden) return false;
+    var root = document.documentElement;
+    if (!root) return false;
+    return root.offsetWidth > 0 && root.offsetHeight > 0;
   }
-  function connectSSE() {
-    closeSSE();
+  function stopFileWatch() {
+    state.watchSeq++;
+    clearTimeout(state.watchTimer);
+    state.watchTimer = 0;
+    state.watchInFlight = false;
+  }
+  function scheduleFileWatch(delayMs) {
+    clearTimeout(state.watchTimer);
     if (!state.path) return;
-    try {
-      var es = new EventSource(withToken('/api/file/watch?path=' + encodeURIComponent(state.path)));
-      state.sse = es;
-      es.addEventListener('changed', function (ev) {
-        var d = {};
-        try { d = JSON.parse(ev.data); } catch (e) { /* ignore */ }
-        if (state.dirty) {
-          showNotice('文件已被外部修改，当前改动尚未保存', {
-            label: '重新加载',
-            onAction: function () { hideNotice(); state.dirty = false; reloadFile(); }
-          });
-        } else {
-          hideNotice();
-          reloadFile();
+    if (!isPaneVisible()) {
+      state.watchTimer = 0;
+      return;
+    }
+    var seq = state.watchSeq;
+    state.watchTimer = setTimeout(function () {
+      if (seq !== state.watchSeq) return;
+      checkFileChanged(seq);
+    }, delayMs == null ? 1800 : delayMs);
+  }
+  function checkFileChanged(seq) {
+    if (seq !== state.watchSeq || !state.path || !isPaneVisible()) {
+      state.watchTimer = 0;
+      return;
+    }
+    if (state.watchInFlight) {
+      scheduleFileWatch(1800);
+      return;
+    }
+    var targetPath = state.path;
+    state.watchInFlight = true;
+    apiGet('/api/file/stat?path=' + encodeURIComponent(targetPath), 4000)
+      .then(function (d) {
+        if (seq !== state.watchSeq || state.path !== targetPath) return;
+        if (d && !d.selfSaved && d.mtimeMs && state.baseMtimeMs && Math.abs(d.mtimeMs - state.baseMtimeMs) > 1) {
+          if (state.dirty) {
+            showNotice('文件已被外部修改，当前改动尚未保存', {
+              label: '重新加载',
+              onAction: function () { hideNotice(); state.dirty = false; reloadFile(); }
+            });
+          } else {
+            hideNotice();
+            reloadFile();
+            return;
+          }
         }
+      })
+      .catch(function () { /* transient network/stat failure; retry next tick */ })
+      .finally(function () {
+        if (seq !== state.watchSeq) return;
+        state.watchInFlight = false;
+        scheduleFileWatch(1800);
       });
-    } catch (e) { /* ignore */ }
+  }
+  function startFileWatch() {
+    stopFileWatch();
+    if (!state.path) return;
+    scheduleFileWatch(1800);
+  }
+  function wakeFileWatch() {
+    if (!state.path || !isPaneVisible()) return;
+    if (!state.watchTimer && !state.watchInFlight) {
+      checkFileChanged(state.watchSeq);
+    }
   }
 
   // ------------------------------------------------------------------
@@ -2199,12 +2246,6 @@
     detectTheme();
     watchTheme();
     initEvents();
-    // Never block initial file opening on /api/info!
-    apiGet('/api/info', 10000).then(function (info) {
-      state.info = info || {};
-      state.recent = (state.info.recentFiles || []).slice(0, 8);
-      if (!state.path) renderRecent();
-    }).catch(function () { state.info = {}; });
 
     var onIncoming = function (fp) {
       var np = normalizeIncomingPath(typeof fp === 'string' ? fp : (fp && (fp.path || fp.uri || fp.file || fp.filePath || fp.fileUri)));
@@ -2219,8 +2260,22 @@
       var hp = extractInitialPath();
       if (hp && hp !== state.path) openFile(hp);
     });
-    window.addEventListener('pagehide', closeSSE);
-    window.addEventListener('beforeunload', closeSSE);
+    window.addEventListener('pagehide', stopFileWatch);
+    window.addEventListener('beforeunload', stopFileWatch);
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) clearTimeout(state.watchTimer), state.watchTimer = 0;
+      else wakeFileWatch();
+    });
+    window.addEventListener('focus', wakeFileWatch);
+    if (typeof ResizeObserver === 'function') {
+      try {
+        var ro = new ResizeObserver(function () {
+          if (isPaneVisible()) wakeFileWatch();
+          else { clearTimeout(state.watchTimer); state.watchTimer = 0; }
+        });
+        ro.observe(document.documentElement);
+      } catch (e) { /* ignore */ }
+    }
     window.addEventListener('message', function (ev) {
       var d = ev && ev.data;
       if (d && typeof d === 'object' && (d.type === 'openFile' || d.type === 'fileOpen' || d.type === 'sidecar:openFile')) {
@@ -2229,8 +2284,16 @@
     });
 
     var p = extractInitialPath();
-    if (p) await openFile(p);
-    else showEmpty();
+    if (p) {
+      await openFile(p);
+    } else {
+      showEmpty();
+      apiGet('/api/info', 10000).then(function (info) {
+        state.info = info || {};
+        state.recent = (state.info.recentFiles || []).slice(0, 8);
+        if (!state.path) renderRecent();
+      }).catch(function () { state.info = {}; });
+    }
   }
   boot();
 })();
