@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import JSZip from 'jszip';
@@ -98,11 +99,15 @@ async function createMinimalPptx(dest) {
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
 </Relationships>`);
   zip.file('ppt/slides/slide1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld><p:spTree>
-    <p:sp><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>QuickDoc 演示标题</a:t></a:r></a:p></p:txBody></p:sp>
+    <p:sp><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>QuickDoc 演示标题</a:t></a:r></a:p><a:p><a:r><a:rPr><a:hlinkClick r:id="rId2" tooltip="查看官网"/></a:rPr><a:t>访问示例文档</a:t></a:r></a:p></p:txBody></p:sp>
   </p:spTree></p:cSld>
 </p:sld>`);
+  zip.file('ppt/slides/_rels/slide1.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/docs" TargetMode="External"/>
+</Relationships>`);
   zip.file('ppt/notesSlides/notesSlide1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld><p:spTree>
@@ -190,6 +195,18 @@ async function run() {
       body: JSON.stringify({ path: path.join(TEST_DIR, 'bad.exe') }),
     });
     assert.equal(openBlocked.status, 400, 'Blocked exe should return 400');
+    const openBlockedHta = await fetch(baseUrl + '/api/file/open-external', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: path.join(TEST_DIR, 'bad.hta') }),
+    });
+    assert.equal(openBlockedHta.status, 400, 'Blocked hta should return 400');
+    const openMissingZip = await fetch(baseUrl + '/api/file/open-external', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: path.join(TEST_DIR, 'missing.zip') }),
+    });
+    assert.equal(openMissingZip.status, 404, 'Non-blocked non-QuickDoc extension (.zip) must pass path policy and return 404 when missing');
 
     console.log('4. Testing Markdown open/stat/parse/save, ETag, SSE cap & concurrency...');
     const mdPath = path.join(TEST_DIR, 'sample.md');
@@ -252,26 +269,177 @@ async function run() {
     });
     assert.equal(conflictRes.status, 409, 'Stale mtime should return 409');
 
-    console.log('5. Testing XLSX multi-sheet parse & save...');
+    console.log('4b. Testing /api/open-url & /api/file/resolve-link security...');
+    const urlUnauth = await fetch(baseUrl + '/api/open-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com' }),
+    });
+    assert.equal(urlUnauth.status, 401, '/api/open-url without token must return 401');
+    for (const badUrl of ['', 'javascript:alert(1)', 'file:///C:/Windows/win.ini', 'ftp://example.com/a']) {
+      const rBad = await fetch(baseUrl + '/api/open-url', {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: badUrl }),
+      });
+      assert.equal(rBad.status, 400, `Unsafe URL "${badUrl}" must return 400`);
+    }
+    const mdTarget = path.join(TEST_DIR, 'target.md');
+    fs.writeFileSync(mdTarget, '# 章节一\n', 'utf8');
+    const resolvedOk = await (await fetch(baseUrl + '/api/file/resolve-link', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ basePath: mdPath, href: './target.md#%E7%AB%A0%E8%8A%82%E4%B8%80' }),
+    })).json();
+    assert.equal(resolvedOk.ok, true);
+    assert.equal(resolvedOk.exists, true);
+    assert.equal(resolvedOk.inQuickDoc, true);
+    assert.equal(resolvedOk.anchor, '章节一');
+    const resolvedBlocked = await fetch(baseUrl + '/api/file/resolve-link', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ basePath: mdPath, href: 'C:\\Windows\\win.ini' }),
+    });
+    assert.equal(resolvedBlocked.status, 400, 'Blocked path via resolve-link must return 400');
+
+    console.log('5. Testing XLSX lossless edit (Issue #1: formulas, types, styles, calcPr, non-A1 origin, hyperlinks)...');
     const xlsxPath = path.join(TEST_DIR, 'data.xlsx');
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['项目', '数量'], ['示例A', '100']]), '概览');
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['指标', '数值'], ['完成率', '95%']]), '明细');
-    fs.writeFileSync(xlsxPath, XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+    const ws1 = {
+      A1: { t: 'n', v: 10 },
+      A2: { t: 'n', v: 20 },
+      A3: { t: 'n', v: 30, f: 'A1+A2' },
+      B1: { t: 'n', v: 0.25, z: '0.0%' },
+      B2: { t: 'b', v: true },
+      C2: { t: 's', v: '查看明细', l: { Target: '#明细!A1', Tooltip: '跳至明细表' } },
+      '!ref': 'A1:C3',
+    };
+    const ws2 = {
+      B2: { t: 'n', v: 100 },
+      C3: { t: 'n', v: 200, f: 'B2*2' },
+      '!ref': 'B2:C3',
+    };
+    XLSX.utils.book_append_sheet(wb, ws1, '概览');
+    XLSX.utils.book_append_sheet(wb, ws2, '明细');
+    // Inject custom cell style s="1", a self-closing empty styled cell C1 right before string-formula D1,
+    // custom styles.xml fill, and calcChain.xml to verify lossless preservation & F1/F2 edge cases
+    const rawXlsxZip = await JSZip.loadAsync(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+    let s1Xml = await rawXlsxZip.file('xl/worksheets/sheet1.xml').async('string');
+    s1Xml = s1Xml
+      .replace('<c r="B1"', '<c r="B1" s="1"')
+      .replace('</row><row r="2">', '<c r="C1" s="1"/><c r="D1" t="str"><f>IF(A1&gt;15,"高","低")</f><v>低</v></c></row><row r="2">')
+      .replace('ref="A1:C3"', 'ref="A1:D3"');
+    rawXlsxZip.file('xl/worksheets/sheet1.xml', s1Xml);
+    rawXlsxZip.file('xl/styles.xml', '<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/></patternFill></fill></fills></styleSheet>');
+    rawXlsxZip.file('xl/calcChain.xml', '<?xml version="1.0" encoding="UTF-8"?><calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="A3" i="1"/></calcChain>');
+    fs.writeFileSync(xlsxPath, await rawXlsxZip.generateAsync({ type: 'nodebuffer' }));
+
     const shParse = await (await fetch(baseUrl + '/api/file/parse?path=' + encodeURIComponent(xlsxPath), { headers: authHeaders })).json();
     assert.equal(shParse.ok, true);
     assert.equal(shParse.sheets.length, 2);
-    shParse.sheets[0].rows[1][1] = '128';
+    assert.equal(shParse.sheets[0].rows[0][0], '10');
+    assert.equal(shParse.sheets[0].rows[2][0], '30');
+    assert.equal(shParse.sheets[0].formulas['2_0'], '=A1+A2', 'XLSX formula must be extracted');
+    assert.equal(shParse.sheets[0].links['1_2'].target, '#明细!A1', 'XLSX cell hyperlink must be extracted');
+    assert.equal(shParse.sheets[0].links['1_2'].source, 'native');
+    // Non-A1 origin sheet (B2:C3) must keep exact 0-based coordinates (B2 = [1][1], C3 = [2][2])
+    assert.equal(shParse.sheets[1].rows[1][1], '100', 'Non-A1 sheet B2 must stay at rows[1][1]');
+    assert.equal(shParse.sheets[1].rows[2][2], '200', 'Non-A1 sheet C3 must stay at rows[2][2]');
+    assert.equal(shParse.sheets[1].formulas['2_2'], '=B2*2', 'Non-A1 sheet formula must stay at 2_2');
+
+    // Incremental save: edit A1 -> 11, add new formula A4 -> =A1*2, add 18-digit ID A5, edit 明细!B2 -> 150
     const shSave = await (await fetch(baseUrl + '/api/file/save', {
       method: 'POST',
       headers: { ...authHeaders, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: xlsxPath, baseMtimeMs: shParse.mtimeMs, kind: 'sheet', payload: { sheets: shParse.sheets } }),
+      body: JSON.stringify({
+        path: xlsxPath,
+        baseMtimeMs: shParse.mtimeMs,
+        kind: 'sheet',
+        payload: {
+          edits: [
+            { sheet: '概览', r: 0, c: 0, value: '11' },
+            { sheet: '概览', r: 3, c: 0, value: '=A1*2' },
+            { sheet: '概览', r: 4, c: 0, value: '110101199001011234' },
+            { sheet: '概览', r: 5, c: 0, value: '=IFS(A1>10,"高",TRUE,"低")' },
+            { sheet: '明细', r: 1, c: 1, value: '150' },
+          ],
+        },
+      }),
     })).json();
-    assert.equal(shSave.ok, true);
-    const shRe = await (await fetch(baseUrl + '/api/file/parse?path=' + encodeURIComponent(xlsxPath), { headers: authHeaders })).json();
-    assert.equal(shRe.sheets[0].rows[1][1], '128');
+    assert.equal(shSave.ok, true, 'XLSX incremental save failed: ' + JSON.stringify(shSave));
+    assert.equal(shSave.diff.length, 5);
 
-    console.log('6. Testing PPTX parse & lossless XML edit...');
+    // Inspect saved XLSX binary directly with SheetJS + JSZip
+    const savedXlsxBuf = fs.readFileSync(xlsxPath);
+    const savedWb = XLSX.read(savedXlsxBuf, { type: 'buffer', cellFormula: true, cellNF: true, sheetStubs: true });
+    const savedWs1 = savedWb.Sheets['概览'];
+    const savedWs2 = savedWb.Sheets['明细'];
+    assert.equal(savedWs1.A1.t, 'n', 'Edited numeric A1 must stay numeric');
+    assert.equal(savedWs1.A1.v, 11);
+    assert.equal(savedWs1.A2.t, 'n', 'Untouched numeric A2 must stay numeric');
+    assert.equal(savedWs1.A2.v, 20);
+    assert.equal(savedWs1.A3.f, 'A1+A2', 'Untouched formula A3 must survive save');
+    assert.equal(savedWs1.A3.t, 'z', 'Stale cached formula value must be cleared (Option A)');
+    assert.equal(savedWs1.A4.f, 'A1*2', 'Newly entered formula A4 must be saved as formula');
+    assert.equal(savedWs1.A5.t, 's', '18-digit ID must stay string without precision loss');
+    assert.equal(savedWs1.A5.v, '110101199001011234');
+    assert.equal(savedWs1.B1.t, 'n', 'Untouched percentage B1 must stay numeric');
+    assert.equal(savedWs1.B1.v, 0.25);
+    assert.equal(savedWs1.B2.t, 'b', 'Untouched boolean B2 must stay boolean');
+    assert.equal(savedWs1.B2.v, true);
+    assert.equal(savedWs2.B2.v, 150, 'Non-A1 sheet edit must stay at B2');
+    assert.equal(savedWs2.C3.f, 'B2*2', 'Non-A1 sheet formula C3 must survive');
+
+    const savedZip = await JSZip.loadAsync(savedXlsxBuf);
+    const savedS1Xml = await savedZip.file('xl/worksheets/sheet1.xml').async('string');
+    const savedStylesXml = await savedZip.file('xl/styles.xml').async('string');
+    const savedWbXml = await savedZip.file('xl/workbook.xml').async('string');
+    assert.ok(savedS1Xml.includes('<c r="A3"><f>A1+A2</f></c>'), 'A3 XML must keep <f>A1+A2</f> with stale <v> stripped');
+    assert.ok(savedS1Xml.includes('<c r="A4"><f>A1*2</f></c>'), 'A4 XML must store new formula');
+    assert.ok(savedS1Xml.includes('<c r="A6"><f>_xlfn.IFS(A1&gt;10,"高",TRUE,"低")</f></c>'), 'Modern Excel IFS formula must auto-prefix _xlfn.');
+    assert.ok(savedS1Xml.includes('<c r="C1" s="1"/><c r="D1"><f>IF(A1&gt;15,"高","低")</f></c>'), 'Self-closing C1 must not prevent stripping t="str" on D1');
+    assert.ok(savedS1Xml.includes('s="1"'), 'Cell style index s="1" must survive lossless patch');
+    assert.ok(savedStylesXml.includes('FFFFFF00'), 'xl/styles.xml custom fill must survive byte-identically');
+    assert.ok(/fullCalcOnLoad="1"/.test(savedWbXml), 'xl/workbook.xml must set fullCalcOnLoad="1"');
+    assert.equal(savedZip.file('xl/calcChain.xml'), null, 'Stale xl/calcChain.xml must be removed');
+
+    const shRe = await (await fetch(baseUrl + '/api/file/parse?path=' + encodeURIComponent(xlsxPath), { headers: authHeaders })).json();
+    assert.equal(shRe.sheets[0].rows[0][0], '11');
+    assert.equal(shRe.sheets[0].rows[2][0], '=A1+A2', 'Uncached formula cell must display =A1+A2 in QuickDoc');
+    assert.equal(shRe.sheets[0].formulas['2_0'], '=A1+A2');
+    assert.equal(shRe.sheets[0].links['1_2'].target, '#明细!A1', 'XLSX cell hyperlink must survive save');
+
+    console.log('5b. Testing Markdown lossless block splitting (Issue #2) & CRLF preservation...');
+    const appJsSource = fs.readFileSync(path.join(VIEWER_ROOT, 'public', 'app.js'), 'utf8');
+    const fnStart = appJsSource.indexOf('function splitMdBlocks(src)');
+    const fnEnd = appJsSource.indexOf('function syncMdBlocksFromContent()');
+    assert.ok(fnStart > 0 && fnEnd > fnStart, 'splitMdBlocks/joinMdBlocks must exist in app.js');
+    const mdSandbox = {};
+    vm.runInNewContext(appJsSource.slice(fnStart, fnEnd), mdSandbox);
+    const mdSamples = [
+      '# 标题\n\n第一段。\n\n第二段。\n\n',
+      '\n\n# 前导空行\n\n\n第一段。\n\n\n\n第二段。',
+      '# 代码块\n\n```js\nconst a = 1;\n\nconst b = 2;\n```\n\n结尾。\n',
+      '# Windows CRLF\r\n\r\n第一段。\r\n\r\n第二段。\r\n\r\n',
+      '# 无结尾换行\n\n正文',
+    ];
+    for (const sample of mdSamples) {
+      const sp = mdSandbox.splitMdBlocks(sample);
+      const rebuilt = mdSandbox.joinMdBlocks(sp.prefix, sp.blocks);
+      assert.equal(rebuilt, sample, `Markdown round-trip mismatch for: ${JSON.stringify(sample)}`);
+    }
+    // Editing a middle block's text without trailing newline must keep blank lines intact
+    const issue2Sample = '# 标题\n\n第一段。\n\n第二段。\n\n';
+    const sp2 = mdSandbox.splitMdBlocks(issue2Sample);
+    assert.equal(sp2.blocks[1].text, '第一段。');
+    sp2.blocks[1].text = '第一段（已修改）。';
+    assert.equal(
+      mdSandbox.joinMdBlocks(sp2.prefix, sp2.blocks),
+      '# 标题\n\n第一段（已修改）。\n\n第二段。\n\n',
+      'Editing a Markdown block must preserve paragraph blank lines',
+    );
+
+    console.log('6. Testing PPTX parse, hyperlinks & lossless XML edit...');
     const pptxPath = path.join(TEST_DIR, 'deck.pptx');
     await createMinimalPptx(pptxPath);
     const pptParse = await (await fetch(baseUrl + '/api/file/parse?path=' + encodeURIComponent(pptxPath), { headers: authHeaders })).json();
@@ -279,6 +447,9 @@ async function run() {
     assert.equal(pptParse.slides.length, 1);
     const firstItem = pptParse.slides[0].items[0];
     assert.ok(firstItem && firstItem.text.includes('QuickDoc'));
+    const linkItem = pptParse.slides[0].items[1];
+    assert.ok(linkItem && Array.isArray(linkItem.links) && linkItem.links[0].href === 'https://example.com/docs', 'PPTX native hyperlink must be extracted');
+    assert.equal(linkItem.links[0].source, 'native');
     const pptSave = await (await fetch(baseUrl + '/api/file/save', {
       method: 'POST',
       headers: { ...authHeaders, 'Content-Type': 'application/json' },
@@ -295,7 +466,27 @@ async function run() {
     assert.equal(pptSave.ok, true);
     const pptRe = await (await fetch(baseUrl + '/api/file/parse?path=' + encodeURIComponent(pptxPath), { headers: authHeaders })).json();
     assert.equal(pptRe.slides[0].items[0].text, 'QuickDoc 已更新标题');
+    assert.equal(pptRe.slides[0].items[1].links[0].href, 'https://example.com/docs', 'PPTX hyperlink must survive lossless edit');
     assert.ok(pptRe.slides[0].notes.includes('更新后的备注'));
+    // A3: PPTX multiline edit must emit sibling <a:br/> outside <a:r> (valid DrawingML)
+    const pptMultiSave = await (await fetch(baseUrl + '/api/file/save', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: pptxPath,
+        baseMtimeMs: pptRe.mtimeMs,
+        kind: 'pptx',
+        payload: { edits: [{ id: firstItem.id, text: '第一行\n第二行' }] },
+      }),
+    })).json();
+    assert.equal(pptMultiSave.ok, true);
+    const pptMultiZip = await JSZip.loadAsync(fs.readFileSync(pptxPath));
+    const pptSlide1Xml = await pptMultiZip.file('ppt/slides/slide1.xml').async('string');
+    const pptRuns = pptSlide1Xml.match(/<a:r\b[^>]*>[\s\S]*?<\/a:r>/g) || [];
+    assert.ok(pptRuns.length >= 2 && pptRuns.every((r) => !/<a:br\b/.test(r)), 'PPTX <a:br/> must NEVER be nested inside <a:r>');
+    assert.ok(pptSlide1Xml.includes('</a:r><a:br/><a:r>'), 'PPTX multiline must emit sibling <a:br/> between <a:r> runs');
+    const pptMultiRe = await (await fetch(baseUrl + '/api/file/parse?path=' + encodeURIComponent(pptxPath), { headers: authHeaders })).json();
+    assert.equal(pptMultiRe.slides[0].items[0].text, '第一行\n第二行', 'PPTX multiline text must round-trip cleanly');
 
     console.log('7. Testing .docx (parse + Chinese outline + lossless edit + backup + Word COM PDF)...');
     const docxPath = path.join(TEST_DIR, 'sample.docx');
@@ -325,6 +516,35 @@ async function run() {
     const updatedBlock = docxRe.blocks.find((b) => b.id === targetBlock.id);
     assert.equal(updatedBlock.text, newText, 'Updated paragraph text mismatch');
     assert.ok(fs.existsSync(path.join(TEST_DATA_DIR, 'backups')), 'Backup directory must exist');
+
+    // A2: DOCX multiline edit must not duplicate <w:br/>, and no-op edit must preserve multi-run formatting
+    const docxA2Path = path.join(TEST_DIR, 'a2.docx');
+    const a2Zip = new JSZip();
+    a2Zip.file('word/document.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Line1</w:t><w:br/><w:t>Line2</w:t></w:r></w:p><w:p><w:r><w:t>Hello </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>World</w:t></w:r></w:p></w:body></w:document>');
+    fs.writeFileSync(docxA2Path, await a2Zip.generateAsync({ type: 'nodebuffer' }));
+    const a2Parse = await (await fetch(baseUrl + '/api/file/parse?path=' + encodeURIComponent(docxA2Path), { headers: authHeaders })).json();
+    assert.equal(a2Parse.blocks[0].text, 'Line1\nLine2');
+    const a2Save = await (await fetch(baseUrl + '/api/file/save', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: docxA2Path,
+        baseMtimeMs: a2Parse.mtimeMs,
+        kind: 'docx',
+        payload: {
+          edits: [
+            { id: 'p0', text: 'Line1-edit\nLine2-edit' },
+            { id: 'p1', text: 'Hello World' }, // no-op edit on bold multi-run paragraph
+          ],
+        },
+      }),
+    })).json();
+    assert.equal(a2Save.ok, true);
+    assert.equal(a2Save.diff.length, 1, 'No-op DOCX edit must not appear in diff');
+    const a2Re = await (await fetch(baseUrl + '/api/file/parse?path=' + encodeURIComponent(docxA2Path), { headers: authHeaders })).json();
+    assert.equal(a2Re.blocks[0].text, 'Line1-edit\nLine2-edit', 'DOCX multiline edit must not duplicate trailing newline');
+    const a2AfterXml = await (await JSZip.loadAsync(fs.readFileSync(docxA2Path))).file('word/document.xml').async('string');
+    assert.ok(a2AfterXml.includes('<w:rPr><w:b/></w:rPr><w:t>World</w:t>'), 'No-op DOCX edit must keep multi-run bold formatting untouched');
 
     if (info.hasWordCom) {
       console.log('   Testing Microsoft Word COM exact PDF export...');
