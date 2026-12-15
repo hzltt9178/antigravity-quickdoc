@@ -149,26 +149,40 @@ function ensurePreserve(openTag) {
   return openTag.replace(/\s*\/?>$/, (suffix) => ` xml:space="preserve"${suffix}`);
 }
 
-function patchParagraph(paragraphXml, rawText) {
+function buildDocxTextBody(openTag, rawText) {
   const lines = String(rawText).replace(/\r\n?/g, '\n').split('\n');
-  const textRe = /(<w:t(?:\s[^>]*)?>)([\s\S]*?)(<\/w:t>)/g;
+  return lines
+    .map((line) => line
+      .split('\t')
+      .map((seg) => `${openTag}${escapeXml(seg)}</w:t>`)
+      .join('<w:tab/>'))
+    .join('<w:br/>');
+}
+
+function patchParagraph(paragraphXml, rawText) {
+  const tokenRe = /(<w:t(?:\s[^>]*)?>)([\s\S]*?)(<\/w:t>)|<w:br(?:\s[^>]*)?\/>|<w:cr\s*\/>|<w:tab\s*\/>/g;
   let output = '';
   let cursor = 0;
   let match;
   let first = true;
 
-  while ((match = textRe.exec(paragraphXml))) {
+  while ((match = tokenRe.exec(paragraphXml))) {
     output += paragraphXml.slice(cursor, match.index);
-    if (first) {
-      const openTag = ensurePreserve(match[1]);
-      output += lines
-        .map((line) => `${openTag}${escapeXml(line)}</w:t>`)
-        .join('<w:br/>');
-      first = false;
-    } else {
-      // Keep the run and its rPr, just empty its text.
-      output += `${match[1]}${match[3]}`;
+    if (match[1] !== undefined) {
+      if (first) {
+        const openTag = ensurePreserve(match[1]);
+        output += buildDocxTextBody(openTag, rawText);
+        first = false;
+      } else {
+        // Keep the run and its rPr, just empty its text.
+        output += `${match[1]}${match[3]}`;
+      }
+    } else if (/\bw:type\s*=\s*(["'])(?:page|column)\1/i.test(match[0])) {
+      // Preserve explicit page/column breaks untouched.
+      output += match[0];
     }
+    // Otherwise drop old inline <w:br/>, <w:cr/>, <w:tab/> so they do not duplicate
+    // after rawText's newlines/tabs have been emitted into the first run.
     cursor = match.index + match[0].length;
   }
   output += paragraphXml.slice(cursor);
@@ -178,9 +192,7 @@ function patchParagraph(paragraphXml, rawText) {
     // the first available rPr so formatting stays consistent.
     const rPrMatch = paragraphXml.match(/<w:rPr>[\s\S]*?<\/w:rPr>/);
     const rPr = rPrMatch ? rPrMatch[0] : '';
-    const body = lines
-      .map((line) => `<w:t xml:space="preserve">${escapeXml(line)}</w:t>`)
-      .join('<w:br/>');
+    const body = buildDocxTextBody('<w:t xml:space="preserve">', rawText);
     const run = `<w:r>${rPr}${body}</w:r>`;
     if (/\/>$/.test(output.trimEnd())) {
       output = output.replace(/\/>$/, `>${run}</w:p>`);
@@ -251,27 +263,29 @@ export async function patchDocx(buffer, edits = []) {
     if (edit && edit.id != null) editMap.set(String(edit.id), String(edit.text ?? ''));
   }
 
+  // Skip no-op edits so untouched / unchanged multi-run formatting stays byte-identical.
+  const changed = paragraphs.filter(
+    (block) => editMap.has(block.id) && block.text !== editMap.get(block.id),
+  );
+  if (changed.length === 0) {
+    return { buffer: Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer), diff: [] };
+  }
+
   // Apply from the end so all recorded offsets stay valid.
-  const targets = paragraphs
-    .filter((block) => editMap.has(block.id))
-    .sort((a, b) => b.start - a.start);
+  const targets = [...changed].sort((a, b) => b.start - a.start);
   let patched = xml;
   for (const block of targets) {
     const replacement = patchParagraph(xml.slice(block.start, block.end), editMap.get(block.id));
     patched = patched.slice(0, block.start) + replacement + patched.slice(block.end);
   }
 
-  const diff = paragraphs
-    .filter((block) => editMap.has(block.id) && block.text !== editMap.get(block.id))
-    .map((block) => ({
-      label: blockLabel(block),
-      before: block.text,
-      after: editMap.get(block.id),
-    }));
+  const diff = changed.map((block) => ({
+    label: blockLabel(block),
+    before: block.text,
+    after: editMap.get(block.id),
+  }));
 
-  if (targets.length > 0) {
-    zip.file('word/document.xml', patched);
-  }
+  zip.file('word/document.xml', patched);
   const output = await zip.generateAsync({
     type: 'nodebuffer',
     compression: 'DEFLATE',

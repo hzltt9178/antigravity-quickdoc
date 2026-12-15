@@ -18,7 +18,8 @@ const HOME = os.homedir();
 const KIND_BY_EXT = new Map();
 const BLOCKED_EXTS = new Set([
   '.exe', '.dll', '.bat', '.cmd', '.ps1', '.msi',
-  '.vbs', '.com', '.scr',
+  '.vbs', '.vbe', '.jse', '.wsf', '.wsh', '.hta',
+  '.com', '.scr', '.pif', '.cpl', '.msc', '.reg', '.lnk',
 ]);
 
 function register(kind, exts) {
@@ -203,6 +204,46 @@ function validatePath(input) {
   };
 }
 
+/**
+ * Validate a path for opening with the OS default application.
+ * Still enforces the exact same system/secret directory blacklist and executable
+ * extension blacklist, while allowing safe non-QuickDoc document/archive formats
+ * (e.g. .zip, .xmind, .drawio, .epub) surfaced on the error page or local links.
+ */
+function validateExternalOpenPath(input) {
+  if (typeof input !== 'string' || !input.trim()) {
+    return fail('INVALID_PATH', '路径不能为空');
+  }
+  let rawInput = input.trim();
+  if (/^file:\/\//i.test(rawInput)) {
+    try {
+      rawInput = fileURLToPath(rawInput);
+    } catch {
+      rawInput = rawInput.replace(/^file:\/\//i, '');
+      if (/^\/[A-Za-z]:/.test(rawInput)) rawInput = rawInput.slice(1);
+    }
+  }
+  const inputPath = path.resolve(path.normalize(rawInput));
+  const realPath = path.resolve(realpathOrOriginal(inputPath));
+  const ext = getExtension(inputPath);
+
+  if (isBlockedPath(realPath) || isBlockedPath(inputPath)) {
+    return fail('BLOCKED_PATH', '出于安全原因，不允许访问该系统路径');
+  }
+  if (BLOCKED_EXTS.has(ext)) {
+    return fail('BLOCKED_EXTENSION', '不允许打开可执行文件或系统脚本');
+  }
+  return {
+    ok: true,
+    path: realPath,
+    realPath,
+    inputPath,
+    name: path.basename(realPath),
+    ext,
+    kind: kindOf(ext),
+  };
+}
+
 export {
   KIND_BY_EXT,
   BLOCKED_EXTS,
@@ -211,5 +252,6 @@ export {
   getExtension,
   getBlockedDirs,
   validatePath,
+  validateExternalOpenPath,
   isBlockedPath,
 };

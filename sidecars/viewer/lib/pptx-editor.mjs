@@ -70,10 +70,11 @@ function findElementRanges(xml, tag) {
 
 function textOf(fragment) {
   const parts = [];
-  const re = /<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>|<a:br\s*\/>|<a:tab\s*\/>/g;
+  const re = /<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>|<a:br\b[^>]*>[\s\S]*?<\/a:br>|<a:br\b[^>]*\/>|<a:tab\s*\/>/g;
   let match;
   while ((match = re.exec(fragment))) {
     if (match[1] !== undefined) parts.push(decodeXml(match[1]));
+    else if (/^<a:tab/i.test(match[0])) parts.push('\t');
     else parts.push('\n');
   }
   return parts.join('');
@@ -148,39 +149,136 @@ function ensurePreserve(openTag) {
   return openTag.replace(/\s*\/?>$/, (suffix) => ` xml:space="preserve"${suffix}`);
 }
 
-function patchParagraph(fragment, rawText) {
+function buildPptRuns(rPr, openTag, rawText) {
   const lines = String(rawText).replace(/\r\n?/g, '\n').split('\n');
-  const re = /(<a:t(?:\s[^>]*)?>)([\s\S]*?)(<\/a:t>)/g;
+  // In DrawingML (CT_TextParagraph), <a:br/> must be a sibling of <a:r> inside <a:p>, never inside <a:r>.
+  return lines
+    .map((line) => `<a:r>${rPr}${openTag}${escapeXml(line)}</a:t></a:r>`)
+    .join('<a:br/>');
+}
+
+function patchParagraph(fragment, rawText) {
+  const tokenRe = /<a:r\b[^>]*>[\s\S]*?<\/a:r>|<a:br\b[^>]*>[\s\S]*?<\/a:br>|<a:br\b[^>]*\/>|<a:tab\s*\/>/g;
   let output = '';
   let cursor = 0;
   let match;
   let first = true;
 
-  while ((match = re.exec(fragment))) {
+  while ((match = tokenRe.exec(fragment))) {
     output += fragment.slice(cursor, match.index);
-    if (first) {
-      const openTag = ensurePreserve(match[1]);
-      output += lines.map((line) => `${openTag}${escapeXml(line)}</a:t>`).join('<a:br/>');
-      first = false;
-    } else {
-      output += `${match[1]}${match[3]}`;
+    const tok = match[0];
+    if (/^<a:r\b/.test(tok)) {
+      const tMatch = tok.match(/(<a:t(?:\s[^>]*)?>)([\s\S]*?)(<\/a:t>)/);
+      if (tMatch) {
+        if (first) {
+          const rPrMatch = tok.match(/<a:rPr\b[^>]*>[\s\S]*?<\/a:rPr>|<a:rPr\b[^>]*\/>/);
+          const rPr = rPrMatch ? rPrMatch[0] : '';
+          const openTag = ensurePreserve(tMatch[1]);
+          output += buildPptRuns(rPr, openTag, rawText);
+          first = false;
+        } else {
+          // Keep subsequent runs' structure/rPr, empty their text node.
+          output += tok.replace(/(<a:t(?:\s[^>]*)?>)[\s\S]*?(<\/a:t>)/, '$1$2');
+        }
+      } else {
+        output += tok;
+      }
     }
-    cursor = match.index + match[0].length;
+    // Old <a:br/> elements are dropped because new lines are emitted as valid sibling <a:br/> elements.
+    cursor = match.index + tok.length;
   }
   output += fragment.slice(cursor);
 
   if (first) {
-    const rPrMatch = fragment.match(/<a:rPr\b[^>]*>[\s\S]*?<\/a:rPr>/);
+    const rPrMatch = fragment.match(/<a:rPr\b[^>]*>[\s\S]*?<\/a:rPr>|<a:rPr\b[^>]*\/>/);
     const rPr = rPrMatch ? rPrMatch[0] : '<a:rPr lang="en-US" dirty="0"/>';
-    const body = lines
-      .map((line) => `<a:t xml:space="preserve">${escapeXml(line)}</a:t>`)
-      .join('<a:br/>');
-    const run = `<a:r>${rPr}${body}</a:r>`;
-    output = /<\/a:p>\s*$/.test(output)
-      ? output.replace(/<\/a:p>\s*$/, `${run}</a:p>`)
-      : output + run;
+    const runs = buildPptRuns(rPr, '<a:t xml:space="preserve">', rawText);
+    if (/<a:endParaRPr\b/.test(output)) {
+      output = output.replace(/<a:endParaRPr\b/, `${runs}<a:endParaRPr`);
+    } else if (/<\/a:p>\s*$/.test(output)) {
+      output = output.replace(/<\/a:p>\s*$/, `${runs}</a:p>`);
+    } else {
+      output += runs;
+    }
   }
   return output;
+}
+
+async function readSlideRels(zip, slideNumberValue) {
+  const map = new Map();
+  const relName = `ppt/slides/_rels/slide${slideNumberValue}.xml.rels`;
+  const relFile = zip.file(relName);
+  if (!relFile) return map;
+  try {
+    const relXml = await relFile.async('string');
+    const relRe = /<Relationship\b[^>]*\/?>/gi;
+    let match;
+    while ((match = relRe.exec(relXml))) {
+      const id = attribute(match[0], 'Id');
+      const target = decodeXml(attribute(match[0], 'Target'));
+      const type = attribute(match[0], 'Type');
+      const targetMode = attribute(match[0], 'TargetMode');
+      if (id && target) map.set(id, { target, type, targetMode });
+    }
+  } catch { /* ignore malformed rels */ }
+  return map;
+}
+
+function extractParagraphLinks(fragment, relMap, currentSlideIdx, totalSlides) {
+  const links = [];
+  const seen = new Set();
+  const runs = findElementRanges(fragment, 'a:r');
+  const inspectChunk = (chunk, label) => {
+    const hlRe = /<a:hlinkClick\b[^>]*\/?>/gi;
+    let m;
+    while ((m = hlRe.exec(chunk))) {
+      const tag = m[0];
+      const rid = attribute(tag, 'r:id') || attribute(tag, 'id');
+      const action = decodeXml(attribute(tag, 'action'));
+      const tooltip = decodeXml(attribute(tag, 'tooltip'));
+      const rel = rid ? relMap.get(rid) : null;
+      let link = null;
+      if (action && /^ppaction:\/\/hlinkshowjump/i.test(action)) {
+        const jm = action.match(/jump=([a-z]+)/i);
+        const kind = jm ? jm[1].toLowerCase() : '';
+        let slideIndex = null;
+        if (kind === 'firstslide') slideIndex = 0;
+        else if (kind === 'lastslide') slideIndex = Math.max(0, totalSlides - 1);
+        else if (kind === 'nextslide') slideIndex = Math.min(Math.max(0, totalSlides - 1), currentSlideIdx + 1);
+        else if (kind === 'previousslide') slideIndex = Math.max(0, currentSlideIdx - 1);
+        if (slideIndex !== null) {
+          link = { text: label, slideIndex, tooltip, source: 'native' };
+        }
+      }
+      if (!link && rel && rel.target) {
+        if (/^External$/i.test(rel.targetMode) || /^(https?|mailto):/i.test(rel.target)) {
+          link = { text: label, href: rel.target, tooltip, source: 'native' };
+        } else {
+          const sm = rel.target.match(/slide(\d+)\.xml/i);
+          if (sm) {
+            link = { text: label, slideIndex: Math.max(0, Number(sm[1]) - 1), tooltip, source: 'native' };
+          } else {
+            link = { text: label, href: rel.target, tooltip, source: 'native' };
+          }
+        }
+      }
+      if (link) {
+        const key = `${link.text}|${link.href || ''}|${link.slideIndex ?? ''}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          links.push(link);
+        }
+      }
+    }
+  };
+  for (const r of runs) {
+    const chunk = fragment.slice(r.start, r.end);
+    inspectChunk(chunk, textOf(chunk).trim());
+  }
+  if (!links.length) {
+    inspectChunk(fragment, textOf(fragment).trim());
+  }
+  return links;
 }
 
 /** Parse slide shapes, tables and speaker notes. */
@@ -191,22 +289,28 @@ export async function parsePptx(buffer) {
     .sort((a, b) => slideNumber(a) - slideNumber(b));
 
   const slides = [];
-  for (const name of slideNames) {
+  const totalSlides = slideNames.length;
+  for (let si = 0; si < slideNames.length; si += 1) {
+    const name = slideNames[si];
     const number = slideNumber(name);
     const file = zip.file(name);
     if (!file) continue;
     const xml = await file.async('string');
+    const relMap = await readSlideRels(zip, number);
     const paragraphs = findElementRanges(xml, 'a:p');
     const cells = findElementRanges(xml, 'a:tc');
 
     const items = paragraphs.map((range, index) => {
       const fragment = xml.slice(range.start, range.end);
       const inCell = cells.some((cell) => cell.start <= range.start && range.end <= cell.end);
-      return {
+      const links = extractParagraphLinks(fragment, relMap, si, totalSlides);
+      const item = {
         id: `s${number}_p${index}`,
         type: inCell ? 'table-cell' : 'text',
         text: textOf(fragment),
       };
+      if (links.length) item.links = links;
+      return item;
     });
 
     const notesFile = await resolveNotesFile(zip, number);
@@ -270,20 +374,21 @@ export async function patchPptx(buffer, edits = [], noteEdits = []) {
       .filter(({ index }) => editMap.has(index))
       .sort((a, b) => b.range.start - a.range.start);
 
+    let slideChanged = false;
     for (const { range, index } of targets) {
       const before = textOf(xml.slice(range.start, range.end));
       const after = editMap.get(index);
+      if (before === after) continue;
       const replacement = patchParagraph(xml.slice(range.start, range.end), after);
       patched = patched.slice(0, range.start) + replacement + patched.slice(range.end);
-      if (before !== after) {
-        diff.push({
-          label: `幻灯片 ${number} · 文本 #${index + 1}`,
-          before,
-          after,
-        });
-      }
+      slideChanged = true;
+      diff.push({
+        label: `幻灯片 ${number} · 文本 #${index + 1}`,
+        before,
+        after,
+      });
     }
-    if (targets.length) changedFiles.set(name, patched);
+    if (slideChanged) changedFiles.set(name, patched);
   }
 
   // ---- speaker notes ----
@@ -297,6 +402,7 @@ export async function patchPptx(buffer, edits = [], noteEdits = []) {
     if (!info.ranges.length) continue;
 
     const after = String(noteEdit.text ?? '');
+    if (info.text === after) continue;
     let patched = xml;
     const ordered = [...info.ranges].sort((a, b) => b.start - a.start);
     ordered.forEach((range, reverseIndex) => {
@@ -307,9 +413,11 @@ export async function patchPptx(buffer, edits = [], noteEdits = []) {
       patched = patched.slice(0, range.start) + replacement + patched.slice(range.end);
     });
     changedFiles.set(notesFile, patched);
-    if (info.text !== after) {
-      diff.push({ label: `幻灯片 ${number} · 备注`, before: info.text, after });
-    }
+    diff.push({ label: `幻灯片 ${number} · 备注`, before: info.text, after });
+  }
+
+  if (changedFiles.size === 0) {
+    return { buffer: Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer), diff: [] };
   }
 
   for (const [name, xml] of changedFiles) {
