@@ -2,6 +2,37 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/) 语义化版本规范。
 
+## [1.2.0] - 2026-12-16
+
+### Added
+- **全格式 `Ctrl+Click`（macOS `⌘+Click`）跳转与引用导航系统**：
+  - 统一采用修饰键触发，避免阅读选字与双击编辑时误触；悬停显示手型光标与极简浮层提示，明确以徽章区分文档自带的 **「原链接」** 与纯文本自动识别的 **「智能匹配」**。
+  - **PDF / Office 精确视图**：叠加原生 PDF Link 注释层（页内跳转与外链），并为无链接纯文本目录行与正文 `[1]` 参考文献提供智能页码/文献定位与悬浮预览；修复 PDF 大纲页码 0-based 偏移 1 页问题。
+  - **Word（`.docx`）**：支持原生 `<a href>` / `_Toc` 目录书签跳转、纯文本目录智能匹配、正文 `[1]` 学术引用定位与裸 URL 识别。
+  - **Markdown / PPTX / Excel / 代码**：支持标题锚点与本地相对文档（QuickDoc 内打开并计入历史）、PPTX 原生 `<a:hlinkClick>` 幻灯片/外链提取、Excel 单元格超链接与 `#Sheet!A1` 跨表定位、纯文本裸 URL 识别。
+  - **Antigravity 内置浏览器联动**：`Ctrl+Click` 打开 `http(s)://` 链接时通过官方 `window.sidecar.ui.toggleAuxPane({ tabType: 'browserView', uri })` 直接在右侧内置浏览器标签页打开（脱离宿主独立运行时平滑回退）。
+  - **跳转历史导航**：顶栏动态呈现 `←` / `→` 按钮并支持 `Alt+←` / `Alt+→` 跨位置/跨文件后退与前进。
+  - **服务端安全接口**：新增 `POST /api/open-url`（仅放行 `http:`/`https:`/`mailto:`）与 `POST /api/file/resolve-link`（经 `path-guard.mjs` 校验本地相对路径与锚点）。
+
+### Fixed
+- **彻底修复保存 `.xlsx` 时公式、数据类型与样式丢失（Ref #1）**：
+  - `sheet-editor.mjs` 读取阶段改用精确 0-based Excel 坐标并开启 `sheetStubs: true`（同步修复非 `A1` 起始工作表如 `B2:C3` 的坐标偏移问题），提取 `formulas` 映射并在双击公式单元格时直接编辑真实 `=公式`。
+  - 写回阶段全面重构为基于 `JSZip` 的 **OOXML ZIP 无损增量补丁**：仅更新实际改动的 `<c>` 单元格，未改动单元格的公式（含跨表、命名区域、共享公式、数组公式）、数据类型、样式（`xl/styles.xml`）、超链接、合并单元格、图表与批注 100% 字节级原样保留。
+  - 写入改动单元格时自动保持原 `s` 样式并正确编码数值/布尔/公式/`inlineStr`（保护 >15 位长编号不被转为科学计数法）；自动补齐 Excel 2010–365 新函数（`IFS`/`XLOOKUP`/`TEXTJOIN`/`FILTER`/`SORT`/`UNIQUE` 等 80+ 函数）的 `_xlfn.`/`_xlfn._xlws.` 前缀防止 `#NAME?`；编辑共享公式主/从单元格时自动物化同组独立公式；清除过期公式缓存 `<v>`、写入 `fullCalcOnLoad="1"` 并移除过期 `xl/calcChain.xml`，确保 Excel / WPS / LibreOffice / Numbers 打开即自动重算。
+- **彻底修复双击 Markdown 再保存导致段落间空行减少（Ref #2）**：
+  - 将 `app.js` Markdown 分块结构重构为无损 `{ text, sep }`（`splitMdBlocks` / `joinMdBlocks`），修复旧版 `split('\n')` 后错用 `join('')` 吃掉块边界换行符的问题，保证多空行、围栏代码块内空行与 CRLF 均 100% 逐字节恒等往返。
+  - 修复 Markdown / 表格 / 代码双击编辑按 `Esc` 或未修改内容失焦时误触发 `markDirty()` 的问题；修复 Markdown 源码模式修改切回预览时未同步 `mdBlocks` 的问题；源码与行内编辑均保留原文件 CRLF/LF 行尾风格。
+- **修复 Word / PPTX 无损编辑同类保真缺陷**：
+  - `docx-editor.mjs`：跳过无实质变更的 no-op 段落重写以保护多 run 混排格式；多行编辑时清理旧 `<w:br/>`/`<w:cr/>`/`<w:tab/>` 避免尾部重复空行，同时保留分页/分栏符。
+  - `pptx-editor.mjs`：多行文本拆分为符合 DrawingML 规范的同级 `<a:r>...</a:r><a:br/><a:r>...</a:r>` 并保持在 `<a:endParaRPr>` 之前；`<a:tab/>` 正确解析为 `\t` 并跳过 no-op 重写。
+- **修复 `.md` 等 Electron 关联软件无法用系统默认软件打开及 `.js` 误执行风险**：
+  - 新增 `cleanDesktopLaunchEnv()`，在唤起系统默认应用时自动剥离宿主 `ELECTRON_RUN_AS_NODE`、`NODE_OPTIONS` 及 `ANTIGRAVITY_*_TOKEN`（解决 `.md` 等关联 VS Code / Typora / Obsidian / Cursor 等 Electron 应用时静默退出的问题，同时防令牌外泄）。
+  - Windows 下检测到 `.js`/`.py`/`.sh` 等脚本类后缀的默认 `open` 命令指向脚本解释器（如 `WScript.exe`）时，自动改走 `edit` 动词或弹出系统「打开方式」，杜绝误执行代码。
+  - 新增 `validateExternalOpenPath()`，放行非预览白名单的普通文件（如 `.zip`/`.xmind`）走「用系统默认应用打开 ↗」，同时扩充拦截 `.hta`/`.wsf`/`.wsh`/`.jse`/`.vbe`/`.reg`/`.lnk` 等高危后缀；修复 PowerShell 捕获 `Win32 1155` 的异常解包并显式设置 `WindowStyle = Normal`。
+- **修复顶栏最近文件下拉菜单横向排布**：修正 `.menu .menu-item` 样式优先级，改为竖向列表、文件名+路径两行排布与上下滚动。
+
+---
+
 ## [1.1.1] - 2026-12-11
 
 ### Fixed
