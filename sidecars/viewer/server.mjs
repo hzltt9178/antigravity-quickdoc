@@ -7,7 +7,7 @@ import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import hljs from 'highlight.js';
 
-import { validatePath } from './lib/path-guard.mjs';
+import { validatePath, validateExternalOpenPath } from './lib/path-guard.mjs';
 import { backupFile } from './lib/backup-store.mjs';
 import { detectCapabilities, convertToPdf } from './lib/office-com.mjs';
 import { parseDocx, patchDocx } from './lib/docx-editor.mjs';
@@ -372,21 +372,90 @@ function serveSse(req, res, filePath) {
   res.on('close', () => cleanup(false));
 }
 
+const STRIP_LAUNCH_ENV = new Set([
+  'ELECTRON_RUN_AS_NODE',
+  'ELECTRON_NO_ASAR',
+  'ELECTRON_NO_ATTACH_CONSOLE',
+  'NODE_OPTIONS',
+  'NODE_CHANNEL_FD',
+  'NODE_CHANNEL_SERIALIZATION_MODE',
+  'ANTIGRAVITY_SIDECAR_UI_TOKEN',
+  'ANTIGRAVITY_CSRF_TOKEN',
+  'ANTIGRAVITY_LS_ADDRESS',
+  'ANTIGRAVITY_AGENTAPI_EXE',
+]);
+
+/** Build a clean environment for launching desktop apps (strips ELECTRON_RUN_AS_NODE & host tokens). */
+function cleanDesktopLaunchEnv(extra = {}) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (STRIP_LAUNCH_ENV.has(k.toUpperCase())) continue;
+    env[k] = v;
+  }
+  return Object.assign(env, extra);
+}
+
 function openWithDefaultApp(filePath) {
   return new Promise((resolve, reject) => {
     if (process.platform === 'win32') {
       const psScript = [
         '$ErrorActionPreference = "Stop"',
         '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+        'Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue',
+        '$p = $env:QD_OPEN_PATH',
+        '$ext = [System.IO.Path]::GetExtension($p).ToLowerInvariant()',
+        '$verb = ""',
+        '$forceOpenWith = $false',
+        '# Guard against script-host open verbs (e.g. .js -> WScript.exe, .py -> py.exe) that would execute code instead of opening an editor',
+        '$scriptLikeExts = @(".js",".mjs",".cjs",".py",".sh",".rb",".php",".pl",".lua")',
+        'if ($scriptLikeExts -contains $ext) {',
+        '  try {',
+        '    Add-Type -TypeDefinition @"',
+        'using System;',
+        'using System.Runtime.InteropServices;',
+        'using System.Text;',
+        'public static class QdAssoc {',
+        '  [DllImport("Shlwapi.dll", CharSet = CharSet.Unicode)]',
+        '  public static extern uint AssocQueryString(uint flags, uint str, string pszAssoc, string pszExtra, [Out] StringBuilder pszOut, [In, Out] ref uint pcchOut);',
+        '  public static string Cmd(string ext, string verb) {',
+        '    string v = string.IsNullOrEmpty(verb) ? null : verb;',
+        '    uint len = 0;',
+        '    AssocQueryString(0, 1, ext, v, null, ref len);',
+        '    if (len == 0) return "";',
+        '    var sb = new StringBuilder((int)len);',
+        '    return AssocQueryString(0, 1, ext, v, sb, ref len) == 0 ? sb.ToString() : "";',
+        '  }',
+        '}',
+        '"@ -ErrorAction SilentlyContinue',
+        '    $openCmd = [QdAssoc]::Cmd($ext, "")',
+        "    $interpRe = '(?i)(^|[\\\\/\"\\s])(wscript|cscript|mshta|cmd|powershell|pwsh|py|python|pythonw|node|sh|bash|ruby|php)(\\.exe)?([\"\\s]|$)'",
+        '    if ($openCmd -and ($openCmd -match $interpRe)) {',
+        '      $editCmd = [QdAssoc]::Cmd($ext, "edit")',
+        '      if ($editCmd -and -not ($editCmd -match $interpRe)) {',
+        '        $verb = "edit"',
+        '      } else {',
+        '        $forceOpenWith = $true',
+        '      }',
+        '    }',
+        '  } catch {}',
+        '}',
         'try {',
-        '  $psi = New-Object System.Diagnostics.ProcessStartInfo',
-        '  $psi.FileName = $env:QD_OPEN_PATH',
-        '  $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($env:QD_OPEN_PATH)',
-        '  $psi.UseShellExecute = $true',
-        '  [System.Diagnostics.Process]::Start($psi) | Out-Null',
-        '} catch [System.ComponentModel.Win32Exception] {',
-        '  if ($_.Exception.NativeErrorCode -eq 1155) {',
-        '    Start-Process -FilePath "rundll32.exe" -ArgumentList @("shell32.dll,OpenAs_RunDLL", $env:QD_OPEN_PATH)',
+        '  if ($forceOpenWith) {',
+        '    Start-Process -FilePath "rundll32.exe" -ArgumentList @("shell32.dll,OpenAs_RunDLL", $p)',
+        '  } else {',
+        '    $psi = New-Object System.Diagnostics.ProcessStartInfo',
+        '    $psi.FileName = $p',
+        '    $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($p)',
+        '    $psi.UseShellExecute = $true',
+        '    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal',
+        '    if ($verb) { $psi.Verb = $verb }',
+        '    [System.Diagnostics.Process]::Start($psi) | Out-Null',
+        '  }',
+        '} catch {',
+        '  $ex = $_.Exception',
+        '  if ($ex -and $ex.InnerException) { $ex = $ex.InnerException }',
+        '  if ($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1155) {',
+        '    Start-Process -FilePath "rundll32.exe" -ArgumentList @("shell32.dll,OpenAs_RunDLL", $p)',
         '  } else { throw }',
         '}',
       ].join('\n');
@@ -400,11 +469,12 @@ function openWithDefaultApp(filePath) {
         if (err) reject(err);
         else resolve();
       };
+      const childEnv = cleanDesktopLaunchEnv({ QD_OPEN_PATH: filePath });
       const child = spawn(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
         {
-          env: { ...process.env, QD_OPEN_PATH: filePath },
+          env: childEnv,
           windowsHide: true,
           stdio: ['ignore', 'ignore', 'pipe'],
         },
@@ -414,6 +484,7 @@ function openWithDefaultApp(filePath) {
       child.on('error', (err) => {
         try {
           const fallback = spawn('explorer.exe', [filePath], {
+            env: cleanDesktopLaunchEnv(),
             windowsHide: true,
             detached: true,
             stdio: 'ignore',
@@ -434,7 +505,79 @@ function openWithDefaultApp(filePath) {
 
     const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
     try {
-      const child = spawn(cmd, [filePath], { detached: true, stdio: 'ignore' });
+      const child = spawn(cmd, [filePath], { env: cleanDesktopLaunchEnv(), detached: true, stdio: 'ignore' });
+      child.on('error', (err) => reject(err));
+      child.unref();
+      resolve();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function validateExternalUrl(raw) {
+  if (typeof raw !== 'string') return { ok: false, error: '链接不能为空' };
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 4096 || /[\r\n\0]/.test(trimmed)) {
+    return { ok: false, error: '无效的链接格式' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: '无法解析链接地址' };
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'http:' && proto !== 'https:' && proto !== 'mailto:') {
+    return { ok: false, error: `出于安全原因，不支持打开 ${proto} 协议链接` };
+  }
+  return { ok: true, url: parsed.href };
+}
+
+function openExternalUrl(urlStr) {
+  return new Promise((resolve, reject) => {
+    if (process.platform === 'win32') {
+      const psScript = [
+        '$ErrorActionPreference = "Stop"',
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+        'Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue',
+        '$psi = New-Object System.Diagnostics.ProcessStartInfo',
+        '$psi.FileName = $env:QD_OPEN_URL',
+        '$psi.UseShellExecute = $true',
+        '$psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal',
+        '[System.Diagnostics.Process]::Start($psi) | Out-Null',
+      ].join('\n');
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+      let settled = false;
+      let stderr = '';
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+        {
+          env: cleanDesktopLaunchEnv({ QD_OPEN_URL: urlStr }),
+          windowsHide: true,
+          stdio: ['ignore', 'ignore', 'pipe'],
+        },
+      );
+      const timer = setTimeout(() => finish(null), 6000);
+      child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+      child.on('error', (err) => finish(err));
+      child.on('close', (code) => {
+        if (code === 0) finish(null);
+        else finish(new Error((stderr || '').trim() || `打开链接失败 (exit ${code})`));
+      });
+      return;
+    }
+    const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+    try {
+      const child = spawn(cmd, [urlStr], { env: cleanDesktopLaunchEnv(), detached: true, stdio: 'ignore' });
       child.on('error', (err) => reject(err));
       child.unref();
       resolve();
@@ -818,10 +961,13 @@ async function handleApi(req, res, url) {
           payload.noteEdits || [],
         ));
       } else if (info.kind === 'sheet') {
+        const sheetInput = Array.isArray(payload.edits)
+          ? { edits: payload.edits, sheets: payload.sheets }
+          : (payload.sheets || []);
         ({ buffer: outputBuffer, diff } = await patchSheet(
           originalBuffer,
           info.ext,
-          payload.sheets || [],
+          sheetInput,
         ));
       } else {
         const content = String(payload.content ?? '');
@@ -878,7 +1024,7 @@ async function handleApi(req, res, url) {
       fail(res, 400, 'BAD_REQUEST', String(error && error.message ? error.message : error));
       return;
     }
-    const info = validatePath(body && body.path);
+    const info = validateExternalOpenPath(body && body.path);
     if (!info.ok) {
       fail(res, 400, info.code, info.error);
       return;
@@ -895,6 +1041,121 @@ async function handleApi(req, res, url) {
       return;
     }
     ok(res);
+    return;
+  }
+
+  // ---------- POST /api/open-url ----------
+  if (route === '/api/open-url' && req.method === 'POST') {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req, 64 * 1024));
+    } catch (error) {
+      fail(res, 400, 'BAD_REQUEST', String(error && error.message ? error.message : error));
+      return;
+    }
+    const checked = validateExternalUrl(body && body.url);
+    if (!checked.ok) {
+      fail(res, 400, 'INVALID_URL', checked.error);
+      return;
+    }
+    try {
+      await openExternalUrl(checked.url);
+    } catch (error) {
+      fail(res, 500, 'OPEN_URL_FAILED', String(error && error.message ? error.message : error));
+      return;
+    }
+    ok(res, { url: checked.url });
+    return;
+  }
+
+  // ---------- POST /api/file/resolve-link ----------
+  if (route === '/api/file/resolve-link' && req.method === 'POST') {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req, 64 * 1024));
+    } catch (error) {
+      fail(res, 400, 'BAD_REQUEST', String(error && error.message ? error.message : error));
+      return;
+    }
+    const baseInfo = validatePath(body && body.basePath);
+    if (!baseInfo.ok) {
+      fail(res, 400, baseInfo.code, baseInfo.error);
+      return;
+    }
+    const rawHref = typeof (body && body.href) === 'string' ? body.href.trim() : '';
+    if (!rawHref) {
+      fail(res, 400, 'INVALID_LINK', '链接路径不能为空');
+      return;
+    }
+    const hashIdx = rawHref.indexOf('#');
+    const rawPart = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+    const rawAnchor = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : '';
+    let anchor = rawAnchor;
+    try {
+      anchor = decodeURIComponent(rawAnchor);
+    } catch { /* keep raw */ }
+
+    const queryIdx = rawPart.indexOf('?');
+    let filePart = queryIdx >= 0 ? rawPart.slice(0, queryIdx) : rawPart;
+    try {
+      filePart = decodeURIComponent(filePart);
+    } catch { /* keep raw */ }
+
+    if (!filePart) {
+      ok(res, {
+        resolvedPath: baseInfo.path,
+        name: baseInfo.name,
+        kind: baseInfo.kind,
+        anchor,
+        sameFile: true,
+        inQuickDoc: true,
+        exists: true,
+      });
+      return;
+    }
+
+    let candidate = filePart;
+    if (/^file:\/\//i.test(candidate)) {
+      try {
+        candidate = fileURLToPath(candidate);
+      } catch {
+        candidate = candidate.replace(/^file:\/\//i, '');
+        if (/^\/[A-Za-z]:/.test(candidate)) candidate = candidate.slice(1);
+      }
+    } else if (!path.isAbsolute(candidate) && !/^[A-Za-z]:[\\/]/.test(candidate)) {
+      candidate = path.resolve(path.dirname(baseInfo.path), candidate);
+    } else {
+      candidate = path.resolve(candidate);
+    }
+
+    const targetInfo = validatePath(candidate);
+    if (!targetInfo.ok) {
+      if (targetInfo.code === 'BLOCKED_PATH' || targetInfo.code === 'BLOCKED_EXTENSION') {
+        fail(res, 400, targetInfo.code, targetInfo.error);
+        return;
+      }
+      const st = statSafe(candidate);
+      ok(res, {
+        resolvedPath: candidate,
+        name: path.basename(candidate),
+        kind: null,
+        anchor,
+        sameFile: false,
+        inQuickDoc: false,
+        exists: Boolean(st),
+      });
+      return;
+    }
+    const st = statSafe(targetInfo.path);
+    ok(res, {
+      resolvedPath: targetInfo.path,
+      name: targetInfo.name,
+      kind: targetInfo.kind,
+      anchor,
+      sameFile: targetInfo.path.toLowerCase() === baseInfo.path.toLowerCase(),
+      inQuickDoc: true,
+      exists: Boolean(st),
+    });
     return;
   }
 
