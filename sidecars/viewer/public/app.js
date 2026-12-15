@@ -30,19 +30,21 @@
 
   var state = {
     info: {}, recent: [], path: '', meta: null, parse: null, openSeq: 0,
-    baseMtimeMs: 0, baseContent: '', content: '', baseSheetsJson: '',
-    sheets: null, currentSheet: 0, sheetRowLimit: 500,
+    baseMtimeMs: 0, baseContent: '', content: '', lineEnding: '\n', baseSheetsJson: '',
+    sheets: null, sheetLinks: [], sheetFormulas: [], sheetEdits: new Map(), currentSheet: 0, sheetRowLimit: 500,
     mode: 'preview', variant: 'fast', sourceMode: false,
     dirty: false, edits: new Map(), noteEdits: new Map(),
     zoom: 1, rotate: 0, bgIndex: 0,
     outline: [], pdfDoc: null, pdfPages: [], pdfContainer: null, pdfTask: null,
+    pdfRefs: null, pdfRefsPromise: null, docxRefs: new Map(),
+    navBack: [], navForward: [], tipTarget: null,
     drawerOpen: false, watchTimer: 0, watchInFlight: false, watchSeq: 0,
     savedDiff: null, morphing: false, morphTimer: 0,
     toastTimer: 0, findTerm: '', findMatches: [], findIndex: 0,
     findReplaceOpen: false, findCaseSensitive: false,
     quoteText: '', quoteLockUntil: 0, quotes: [], quoteNextId: 1, quoteSending: false,
     switchItems: [], switchIndex: 0,
-    mdBlocks: null, theme: 'light', mediaQuery: null, zoomTimer: 0
+    mdPrefix: '', mdBlocks: null, theme: 'light', mediaQuery: null, zoomTimer: 0
   };
 
   var EDITABLE_KINDS = { docx: 1, pptx: 1, sheet: 1, markdown: 1, html: 1, code: 1 };
@@ -224,6 +226,12 @@
     var kind = state.parse ? state.parse.kind : null;
     var meta = state.meta || {};
     var left = [];
+    if (state.navBack.length || state.navForward.length) {
+      left.push('<span class="tb-nav" id="tbNav">' +
+        '<button type="button" id="tbBack" title="返回上一位置 (Alt+←)"' + (state.navBack.length ? '' : ' disabled') + '>←</button>' +
+        '<button type="button" id="tbFwd" title="前进 (Alt+→)"' + (state.navForward.length ? '' : ' disabled') + '>→</button>' +
+        '</span>');
+    }
     left.push('<button class="tb-file" id="tbFile" title="最近文件（Ctrl+P）">' +
       (kind ? kindIcon(kind) : '▤') + ' <span class="tb-name">' + esc(meta.name || '未打开文件') + '</span><span class="caret">▾</span></button>');
     var status = ['<span id="tbDirty" class="dirty-dot hidden">●</span>'];
@@ -300,8 +308,8 @@
     var items = state.recent.slice(0, 8);
     m.innerHTML = items.length
       ? items.map(function (f) {
-        return '<button class="menu-item" data-open="' + esc(f.path) + '">' + esc(f.name) +
-          '<span class="mi-sub">' + esc(f.path) + '</span></button>';
+        return '<button class="menu-item" data-open="' + esc(f.path) + '"><span class="mi-name">' + esc(f.name) +
+          '</span><span class="mi-sub">' + esc(f.path) + '</span></button>';
       }).join('')
       : '<div class="menu-item" style="color:var(--muted)">暂无最近文件</div>' +
         '<button class="menu-item" id="fileMenuSwitch">打开最近文件（Ctrl+P）</button>';
@@ -341,16 +349,18 @@
   }
   function resetState(path) {
     stopFileWatch();
+    hideLinkTip();
     clearTimeout(state.morphTimer); state.morphing = false; state.savedDiff = null;
     hideNotice(); closeFind(); closeSwitcher(); closeDrawer(); hideQuote();
     state.path = path; state.meta = null; state.parse = null;
-    state.baseMtimeMs = 0; state.baseContent = ''; state.content = '';
-    state.baseSheetsJson = ''; state.sheets = null; state.currentSheet = 0; state.sheetRowLimit = 500;
+    state.baseMtimeMs = 0; state.baseContent = ''; state.content = ''; state.lineEnding = '\n';
+    state.baseSheetsJson = ''; state.sheets = null; state.sheetLinks = []; state.sheetFormulas = []; state.sheetEdits.clear(); state.currentSheet = 0; state.sheetRowLimit = 500;
     state.mode = 'preview'; state.variant = 'fast'; state.sourceMode = false;
     state.dirty = false; state.edits.clear(); state.noteEdits.clear();
     state.zoom = 1; state.rotate = 0; state.bgIndex = 0;
     state.outline = []; state.pdfDoc = null; state.pdfPages = []; state.pdfContainer = null; state.pdfTask = null;
-    state.mdBlocks = null; state.findTerm = ''; state.findMatches = [];
+    state.pdfRefs = null; state.pdfRefsPromise = null; state.docxRefs = new Map();
+    state.mdPrefix = ''; state.mdBlocks = null; state.findTerm = ''; state.findMatches = [];
     $('#doc').className = 'doc';
     $('#doc').style.zoom = '1';
     $('#doc').innerHTML = '';
@@ -399,14 +409,24 @@
       if (parse.editable === false) state.meta.editable = false;
       if (parse.kind === 'markdown' || parse.kind === 'html' || parse.kind === 'code') {
         state.baseContent = parse.content || '';
+        state.lineEnding = state.baseContent.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
         state.content = state.baseContent;
-        if (parse.kind === 'markdown') state.mdBlocks = splitBlocks(state.content);
+        if (parse.kind === 'markdown') syncMdBlocksFromContent();
       }
       if (parse.kind === 'sheet') {
         state.sheets = (parse.sheets || []).map(function (s) {
           return { name: s.name, rows: s.rows.map(function (r) { return r.slice(); }) };
         });
+        state.sheetLinks = (parse.sheets || []).map(function (s) { return s.links || {}; });
+        state.sheetFormulas = (parse.sheets || []).map(function (s) { return Object.assign({}, s.formulas || {}); });
+        state.sheetEdits.clear();
         state.baseSheetsJson = JSON.stringify(state.sheets);
+        if (opts.sheetIndex != null && opts.sheetIndex >= 0 && opts.sheetIndex < state.sheets.length) {
+          state.currentSheet = opts.sheetIndex;
+        }
+      }
+      if (opts.variant && VARIED_KINDS[parse.kind]) {
+        state.variant = opts.variant;
       }
       renderTopBar();
       await renderDoc();
@@ -414,7 +434,9 @@
       renderSheetBar();
       buildDrawer();
       startFileWatch();
-      if (opts.scrollTop != null) {
+      if (opts.anchor) {
+        requestAnimationFrame(function () { jumpToAnchorInCurrentDoc(opts.anchor, false); });
+      } else if (opts.scrollTop != null) {
         requestAnimationFrame(function () { $('#scroll').scrollTop = opts.scrollTop; });
       }
     } catch (e) {
@@ -490,6 +512,7 @@
       state.outline = (state.parse.outline || []).map(function (o) {
         return { id: o.id, level: o.level, text: o.text, kind: 'outline' };
       });
+      enhanceDocxLinks($('.docx-body', doc));
     } catch (e) {
       doc.innerHTML = '<div class="err">' + esc(e.message || 'Word 预览失败') + '</div>';
     }
@@ -555,7 +578,7 @@
     slides.forEach(function (s, si) {
       var items = (s.items || []).map(function (it) {
         return '<div class="slide-item' + (it.type === 'table-cell' ? ' cell' : '') + '"' +
-          (it.id ? ' data-item-id="' + esc(it.id) + '"' : '') + '>' + esc(it.text) + '</div>';
+          (it.id ? ' data-item-id="' + esc(it.id) + '"' : '') + '>' + renderPptItemHtml(it) + '</div>';
       }).join('');
       var noteText = s.notes || '';
       var sec = document.createElement('section');
@@ -711,11 +734,17 @@
       textDiv.className = 'pdf-text-layer';
       textDiv.style.width = viewport.width + 'px';
       textDiv.style.height = viewport.height + 'px';
+      var linkDiv = document.createElement('div');
+      linkDiv.className = 'pdf-link-layer';
+      linkDiv.style.width = viewport.width + 'px';
+      linkDiv.style.height = viewport.height + 'px';
       holder.appendChild(canvas);
       holder.appendChild(textDiv);
+      holder.appendChild(linkDiv);
       await page.render({ canvasContext: canvas.getContext('2d'), viewport: viewport }).promise;
       var tc = await page.getTextContent();
       renderTextLayer(textDiv, tc, viewport);
+      await renderPdfLinks(linkDiv, page, tc, viewport, entry.pageNum);
     } catch (e) {
       entry.rendered = false;
       entry.el.innerHTML = '<div class="err">此页渲染失败</div>';
@@ -741,23 +770,86 @@
   }
 
   // ---- markdown ----
-  function splitBlocks(src) {
-    var lines = String(src || '').split('\n');
-    var out = [], cur = [], fence = false, fc = '';
-    for (var i = 0; i < lines.length; i++) {
+  function applyTextEol(text) {
+    var s = String(text == null ? '' : text);
+    return state.lineEnding === '\r\n' ? s.replace(/\r?\n/g, '\r\n') : s.replace(/\r\n/g, '\n');
+  }
+  function splitMdBlocks(src) {
+    var text = String(src || '');
+    if (!text) return { prefix: '', blocks: [{ text: '', sep: '' }] };
+    var lines = text.match(/[^\r\n]*(?:\r\n|\n|$)/g) || [];
+    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+
+    var prefix = '';
+    var i = 0;
+    while (i < lines.length && lines[i].trim() === '') {
+      prefix += lines[i];
+      i++;
+    }
+    var blocks = [];
+    var cur = '';
+    var sep = '';
+    var fence = false;
+    var fc = '';
+    var inSep = false;
+
+    for (; i < lines.length; i++) {
       var line = lines[i];
-      var m = line.match(/^\s*(```|~~~)/);
-      if (m) {
-        if (!fence) { fence = true; fc = m[1].charAt(0); }
-        else if (m[1].charAt(0) === fc) { fence = false; }
-      }
-      cur.push(line);
-      if (!fence && line.trim() === '' && cur.some(function (x) { return x.trim(); })) {
-        out.push(cur.join('\n')); cur = [];
+      var isBlank = line.trim() === '';
+      if (!inSep) {
+        var m = line.match(/^\s*(```|~~~)/);
+        if (m) {
+          if (!fence) { fence = true; fc = m[1].charAt(0); }
+          else if (m[1].charAt(0) === fc) { fence = false; }
+        }
+        if (!fence && isBlank) {
+          var nlMatch = cur.match(/(\r\n|\n)$/);
+          if (nlMatch) {
+            cur = cur.slice(0, -nlMatch[1].length);
+            sep = nlMatch[1] + line;
+          } else {
+            sep = line;
+          }
+          inSep = true;
+        } else {
+          cur += line;
+        }
+      } else {
+        if (isBlank) {
+          sep += line;
+        } else {
+          blocks.push({ text: cur, sep: sep });
+          cur = line;
+          sep = '';
+          inSep = false;
+          var m2 = line.match(/^\s*(```|~~~)/);
+          if (m2) { fence = true; fc = m2[1].charAt(0); }
+        }
       }
     }
-    if (cur.length) out.push(cur.join('\n'));
-    return out.length ? out : [String(src || '')];
+    if (cur !== '' || sep !== '' || !blocks.length) {
+      if (!inSep) {
+        var endNl = cur.match(/(\r\n|\n)$/);
+        if (endNl) {
+          cur = cur.slice(0, -endNl[1].length);
+          sep = endNl[1];
+        }
+      }
+      blocks.push({ text: cur, sep: sep });
+    }
+    return { prefix: prefix, blocks: blocks };
+  }
+  function joinMdBlocks(prefix, blocks) {
+    var out = String(prefix || '');
+    for (var i = 0; i < (blocks || []).length; i++) {
+      out += (blocks[i].text || '') + (blocks[i].sep || '');
+    }
+    return out;
+  }
+  function syncMdBlocksFromContent() {
+    var sp = splitMdBlocks(state.content);
+    state.mdPrefix = sp.prefix;
+    state.mdBlocks = sp.blocks;
   }
   async function renderMarkdown() {
     var doc = $('#doc');
@@ -775,13 +867,14 @@
       var wrap = document.createElement('div');
       wrap.className = 'md-block';
       wrap.setAttribute('data-md-block', i);
-      wrap.innerHTML = markedBlock(b);
+      wrap.innerHTML = markedBlock(b && typeof b === 'object' ? b.text : b);
       paper.appendChild(wrap);
     });
     renderMath(paper);
     state.outline = (state.parse.outline || []).map(function (o) {
       return { id: o.id, level: o.level, text: o.text, line: o.line, kind: 'outline' };
     });
+    enhanceMarkdownLinks(paper);
   }
   function markedBlock(src) {
     try { return window.marked.parse(src); }
@@ -802,25 +895,41 @@
   }
   function inlineEditMd(el) {
     var idx = +el.getAttribute('data-md-block');
+    var block = state.mdBlocks && state.mdBlocks[idx];
+    var origRaw = block ? String(block.text || '') : '';
+    var origVal = origRaw.replace(/\r\n/g, '\n');
     var ta = document.createElement('textarea');
     ta.className = 'inline-editor';
-    ta.value = state.mdBlocks[idx] || '';
+    ta.value = origVal;
     el.replaceWith(ta);
     ta.focus();
+    var cancelled = false;
     var commit = function () {
-      state.mdBlocks[idx] = ta.value;
-      state.content = state.mdBlocks.join('');
+      if (cancelled || ta.value === origVal) {
+        ta.replaceWith(el);
+        return;
+      }
+      var nextRaw = applyTextEol(ta.value);
+      state.mdBlocks[idx].text = nextRaw;
+      state.content = joinMdBlocks(state.mdPrefix, state.mdBlocks);
       markDirty();
+      if (/\n\s*\n/.test(ta.value)) {
+        syncMdBlocksFromContent();
+        renderMarkdown();
+        return;
+      }
       var wrap = document.createElement('div');
       wrap.className = 'md-block';
       wrap.setAttribute('data-md-block', idx);
-      wrap.innerHTML = markedBlock(ta.value);
+      wrap.innerHTML = markedBlock(nextRaw);
       ta.replaceWith(wrap);
       renderMath(wrap);
+      var mdPaper = $('#mdPaper');
+      if (mdPaper) enhanceMarkdownLinks(mdPaper);
     };
     ta.addEventListener('blur', commit, { once: true });
     ta.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') { e.stopPropagation(); ta.value = state.mdBlocks[idx] || ''; ta.blur(); }
+      if (e.key === 'Escape') { e.stopPropagation(); cancelled = true; ta.blur(); }
       else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ta.blur(); }
     });
   }
@@ -841,13 +950,13 @@
     doc.classList.add('paper-mode');
     doc.innerHTML = '<div class="paper code-paper" id="codePaper"></div>';
     var paper = $('#codePaper', doc);
-    var lines = String(state.content || '').split('\n');
+    var lines = String(state.content || '').split(/\r?\n/);
     var frags = [];
     if (state.parse.highlightedHtml) {
       var inner = state.parse.highlightedHtml;
       inner = inner.replace(/^\s*<pre[^>]*>/i, '').replace(/<\/pre>\s*$/i, '');
       inner = inner.replace(/^\s*<code[^>]*>/i, '').replace(/<\/code>\s*$/i, '');
-      frags = inner.split('\n');
+      frags = inner.split(/\r?\n/);
     }
     lines.forEach(function (line, i) {
       var row = document.createElement('div');
@@ -857,27 +966,42 @@
         (frags[i] != null ? frags[i] : esc(line)) + '</span>';
       paper.appendChild(row);
     });
+    enhanceBareUrls(paper);
   }
   function inlineEditLine(el) {
     var i = +el.getAttribute('data-line');
     var ta = document.createElement('textarea');
     ta.className = 'inline-editor code-inline';
-    var arr = String(state.content || '').split('\n');
-    ta.value = arr[i] || '';
+    var arr = String(state.content || '').split(/\r?\n/);
+    var origVal = arr[i] != null ? arr[i] : '';
+    ta.value = origVal;
     el.replaceWith(ta);
     ta.focus();
+    var cancelled = false;
     var commit = function () {
-      var a = String(state.content || '').split('\n');
-      a[i] = ta.value; state.content = a.join('\n'); markDirty();
+      if (cancelled || ta.value === origVal) {
+        ta.replaceWith(el);
+        return;
+      }
+      var a = String(state.content || '').split(/\r?\n/);
+      a[i] = ta.value;
+      state.content = applyTextEol(a.join('\n'));
+      markDirty();
+      if (ta.value.indexOf('\n') >= 0) {
+        state.parse.highlightedHtml = '';
+        renderCode();
+        return;
+      }
       var row = document.createElement('div');
       row.className = 'code-line';
       row.setAttribute('data-line', i);
       row.innerHTML = '<span class="ln">' + (i + 1) + '</span><span class="lc">' + esc(ta.value) + '</span>';
       ta.replaceWith(row);
+      enhanceBareUrls(row);
     };
     ta.addEventListener('blur', commit, { once: true });
     ta.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') { e.stopPropagation(); ta.blur(); }
+      if (e.key === 'Escape') { e.stopPropagation(); cancelled = true; ta.blur(); }
       else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ta.blur(); }
     });
   }
@@ -898,6 +1022,31 @@
     while (n > 0) { var m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); }
     return s;
   }
+  function buildSheetCellHtml(r, c2, val, sheetLinks, sheetFormulas) {
+    var key = r + '_' + c2;
+    var link = sheetLinks && sheetLinks[key];
+    var formula = sheetFormulas && sheetFormulas[key];
+    var attrs = '';
+    var cls = 'cell';
+    if (formula) {
+      cls += ' has-formula';
+      attrs += ' title="' + esc('公式: ' + formula + '（双击编辑公式）') + '"';
+    }
+    if (link && link.target) {
+      var lt = String(link.target).trim();
+      var jKind = isExternalUrl(lt) ? 'url' : (isSheetRef(lt) ? 'sheet-cell' : 'local');
+      var jLabel = link.tooltip || (jKind === 'sheet-cell' ? ('跳至单元格 ' + lt.replace(/^#/, '')) : (jKind === 'url' ? lt : ('打开 ' + lt)));
+      cls += ' qd-jump qd-jump-native';
+      attrs += ' data-qd-jump="' + jKind + '" data-qd-source="native" data-qd-target="' + esc(lt) + '" data-qd-label="' + esc(jLabel) + '"';
+    } else {
+      var um = String(val).match(/https?:\/\/[^\s<>'"()，。；！？、】）]+/i);
+      if (um) {
+        cls += ' qd-jump qd-jump-smart';
+        attrs += ' data-qd-jump="url" data-qd-source="smart" data-qd-target="' + esc(um[0]) + '" data-qd-label="' + esc(um[0]) + '"';
+      }
+    }
+    return '<div class="' + cls + '" data-r="' + r + '" data-c="' + c2 + '"' + attrs + '>' + esc(val) + '</div>';
+  }
   function renderSheet() {
     var doc = $('#doc');
     doc.classList.add('paper-mode');
@@ -912,11 +1061,14 @@
     var html = '<thead><tr><th class="rownum"></th>';
     for (var c = 0; c < maxCols; c++) html += '<th>' + colName(c) + '</th>';
     html += '</tr></thead><tbody>';
+    var sheetLinks = (state.sheetLinks && state.sheetLinks[state.currentSheet]) || {};
+    var sheetFormulas = (state.sheetFormulas && state.sheetFormulas[state.currentSheet]) || {};
     for (var r = 0; r < shownRows; r++) {
       var row = sheet.rows[r] || [];
       html += '<tr><td class="rownum">' + (r + 1) + '</td>';
       for (var c2 = 0; c2 < maxCols; c2++) {
-        html += '<td><div class="cell" data-r="' + r + '" data-c="' + c2 + '">' + esc(row[c2] || '') + '</div></td>';
+        var val = row[c2] || '';
+        html += '<td>' + buildSheetCellHtml(r, c2, val, sheetLinks, sheetFormulas) + '</td>';
       }
       html += '</tr>';
     }
@@ -929,29 +1081,46 @@
   }
   function inlineEditCell(el) {
     var r = +el.getAttribute('data-r'), c = +el.getAttribute('data-c');
+    var sheetIdx = state.currentSheet;
+    var sheet = state.sheets[sheetIdx];
+    if (!sheet) return;
+    var sheetLinks = (state.sheetLinks && state.sheetLinks[sheetIdx]) || {};
+    var sheetFormulas = (state.sheetFormulas && state.sheetFormulas[sheetIdx]) || {};
+    var cellKey = r + '_' + c;
+    var origDisplay = (sheet.rows[r] || [])[c] || '';
+    var origFormula = sheetFormulas[cellKey] || '';
+    var origEditable = origFormula || origDisplay;
     var ta = document.createElement('textarea');
     ta.className = 'inline-editor';
-    ta.value = (state.sheets[state.currentSheet].rows[r] || [])[c] || '';
+    ta.value = origEditable;
     el.replaceWith(ta);
     ta.focus(); ta.select();
+    var cancelled = false;
     var commit = function () {
-      var rows = state.sheets[state.currentSheet].rows;
+      if (cancelled || ta.value === origEditable) {
+        ta.replaceWith(el);
+        return;
+      }
+      var nextVal = ta.value;
+      var rows = sheet.rows;
       while (rows.length <= r) rows.push([]);
-      rows[r][c] = ta.value;
+      rows[r][c] = nextVal;
+      if (nextVal.charAt(0) === '=' && nextVal.length > 1) {
+        sheetFormulas[cellKey] = nextVal;
+      } else {
+        delete sheetFormulas[cellKey];
+      }
+      state.sheetEdits.set(sheet.name + '\0' + r + '\0' + c, {
+        sheet: sheet.name, r: r, c: c, value: nextVal
+      });
       markDirty();
-      var d = document.createElement('div');
-      d.className = 'cell'; d.setAttribute('data-r', r); d.setAttribute('data-c', c);
-      d.textContent = ta.value;
-      ta.replaceWith(d);
+      var holder = document.createElement('div');
+      holder.innerHTML = buildSheetCellHtml(r, c, nextVal, sheetLinks, sheetFormulas);
+      ta.replaceWith(holder.firstChild);
     };
-    ta.addEventListener('input', function () {
-      var rows = state.sheets[state.currentSheet].rows;
-      while (rows.length <= r) rows.push([]);
-      rows[r][c] = ta.value; markDirty();
-    });
     ta.addEventListener('blur', commit, { once: true });
     ta.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') { e.stopPropagation(); ta.blur(); }
+      if (e.key === 'Escape') { e.stopPropagation(); cancelled = true; ta.blur(); }
       else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ta.blur(); }
     });
   }
@@ -1057,7 +1226,7 @@
     } else if (el.hasAttribute && el.hasAttribute('data-notes-id')) {
       state.noteEdits.set(+el.getAttribute('data-slide-index'), el.textContent); markDirty();
     } else if (el.id === 'mdSource' || el.id === 'htmlSource' || el.id === 'codeSource') {
-      state.content = el.value; markDirty();
+      state.content = applyTextEol(el.value); markDirty();
     }
   }
 
@@ -1073,7 +1242,7 @@
       }
       return payload;
     }
-    if (kind === 'sheet') return { sheets: state.sheets.map(function (s) { return { name: s.name, rows: s.rows }; }) };
+    if (kind === 'sheet') return { edits: Array.from(state.sheetEdits.values()) };
     return { content: state.content };
   }
   async function doSave(force) {
@@ -1086,8 +1255,24 @@
       });
       state.baseMtimeMs = r.mtimeMs;
       state.dirty = false;
-      state.edits.clear(); state.noteEdits.clear();
+      state.edits.clear(); state.noteEdits.clear(); state.sheetEdits.clear();
       state.baseContent = state.content;
+      if (kind === 'sheet') {
+        try {
+          var fresh = await apiGet('/api/file/parse?path=' + encodeURIComponent(state.path), 10000);
+          if (fresh && Array.isArray(fresh.sheets)) {
+            state.parse = fresh;
+            state.sheets = fresh.sheets.map(function (s) {
+              return { name: s.name, rows: s.rows.map(function (row) { return row.slice(); }) };
+            });
+            state.sheetLinks = fresh.sheets.map(function (s) { return s.links || {}; });
+            state.sheetFormulas = fresh.sheets.map(function (s) { return Object.assign({}, s.formulas || {}); });
+            state.baseSheetsJson = JSON.stringify(state.sheets);
+            renderSheet();
+            renderSheetBar();
+          }
+        } catch (eRefresh) { /* keep local view if refresh fails */ }
+      }
       if (state.sheets) state.baseSheetsJson = JSON.stringify(state.sheets);
       syncTopBarFlags();
       beginSaveMorph(r.diff || []);
@@ -1122,6 +1307,10 @@
     }, 3500);
   }
   function onSaveClick() {
+    var ae = document.activeElement;
+    if (ae && ae.classList && ae.classList.contains('inline-editor')) {
+      ae.blur();
+    }
     if (state.morphing) return sendDiffComment();
     doSave(false);
   }
@@ -1411,21 +1600,20 @@
     var it = state.outline[i];
     if (!it) return;
     closeDrawer();
+    pushNavHistory();
     if (it.kind === 'ppt') {
-      var card = $('.slide-card[data-slide-index="' + it.index + '"]');
-      if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      jumpToSlide(it.index);
     } else if (it.kind === 'pdf') {
       resolvePdfPage(it.dest).then(function (num) {
-        var pg = $('.pdf-page[data-page="' + num + '"]');
-        if (pg) pg.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        jumpToPdfPage(num);
       });
     } else if (state.parse && state.parse.kind === 'markdown') {
       var blocks = $$('#doc [data-md-block]');
       var target = blocks.filter(function (b) { return norm(b.textContent) === norm(it.text); })[0];
-      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (target) scrollAndFlash(target);
     } else {
       var el = $('[data-block-id="' + (it.id + '') + '"]');
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (el) scrollAndFlash(el);
     }
   }
   async function resolvePdfPage(dest) {
@@ -1433,9 +1621,893 @@
       if (!state.pdfDoc) return 1;
       var d = dest;
       if (typeof d === 'string') d = await state.pdfDoc.getDestination(d);
-      if (Array.isArray(d) && d[0]) return await state.pdfDoc.getPageIndex(d[0]);
+      if (Array.isArray(d) && d[0]) {
+        if (typeof d[0] === 'number') return Math.max(1, d[0] + 1);
+        var idx = await state.pdfDoc.getPageIndex(d[0]);
+        return Math.max(1, idx + 1);
+      }
     } catch (e) { /* ignore */ }
     return 1;
+  }
+
+  // ------------------------------------------------------------------
+  // unified jump, hover tooltip & navigation history (Ctrl/Cmd + Click)
+  // ------------------------------------------------------------------
+  var IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+  var JUMP_KEY_LABEL = IS_MAC ? '⌘+点击' : 'Ctrl+点击';
+
+  function isExternalUrl(s) {
+    return /^(https?:|mailto:)/i.test(String(s || '').trim());
+  }
+  function isSheetRef(s) {
+    var t = String(s || '').trim();
+    if (!t) return false;
+    if (t.charAt(0) === '#') return /^#(?:'[^']+'|[^!#]+)!?[A-Za-z]+\d+/.test(t) || /^#[A-Za-z]+\d+$/.test(t);
+    return /^(?:'[^']+'|[^!\\/:*?"<>|]+)![A-Za-z]+\d+/.test(t);
+  }
+  function slugifyHeading(text) {
+    return String(text || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[\s_]+/g, '-')
+      .replace(/[^\w\u4e00-\u9fa5-]/g, '')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '') || 'section';
+  }
+  function flashTarget(el) {
+    if (!el || !el.classList) return;
+    el.classList.remove('qd-jump-flash');
+    void el.offsetWidth;
+    el.classList.add('qd-jump-flash');
+    setTimeout(function () { try { el.classList.remove('qd-jump-flash'); } catch (e) { /* ignore */ } }, 1600);
+  }
+  function scrollAndFlash(el, block) {
+    if (!el) return;
+    var target = el;
+    if (!(target.textContent || '').trim() && target.closest) {
+      var blk = target.closest('h1,h2,h3,h4,h5,h6,p,li,td,th');
+      if (blk) target = blk;
+    }
+    try { target.scrollIntoView({ behavior: 'smooth', block: block || 'center' }); } catch (e) { target.scrollIntoView(); }
+    flashTarget(target);
+  }
+
+  function currentNavSnapshot() {
+    if (!state.path) return null;
+    var sc = $('#scroll');
+    return {
+      path: state.path,
+      scrollTop: sc ? sc.scrollTop : 0,
+      sheetIndex: state.currentSheet || 0,
+      variant: state.variant || 'fast',
+      label: (state.meta && state.meta.name) || ''
+    };
+  }
+  function syncNavButtons() {
+    var hasAny = state.navBack.length > 0 || state.navForward.length > 0;
+    var nav = $('#tbNav');
+    if (hasAny && !nav) {
+      renderTopBar();
+      return;
+    }
+    if (!hasAny && nav) {
+      renderTopBar();
+      return;
+    }
+    if (nav) {
+      var b = $('#tbBack'), f = $('#tbFwd');
+      if (b) b.disabled = !state.navBack.length;
+      if (f) f.disabled = !state.navForward.length;
+    }
+  }
+  function pushNavHistory() {
+    var snap = currentNavSnapshot();
+    if (!snap) return;
+    var top = state.navBack[state.navBack.length - 1];
+    if (top && top.path === snap.path && Math.abs(top.scrollTop - snap.scrollTop) < 12 && top.sheetIndex === snap.sheetIndex) {
+      return;
+    }
+    state.navBack.push(snap);
+    if (state.navBack.length > 40) state.navBack.shift();
+    state.navForward = [];
+    syncNavButtons();
+  }
+  function restoreNavSnapshot(snap) {
+    if (!snap || !snap.path) return;
+    if (snap.path === state.path && state.meta) {
+      if (state.parse && state.parse.kind === 'sheet' && snap.sheetIndex !== state.currentSheet) {
+        state.currentSheet = snap.sheetIndex;
+        renderSheet(); renderSheetBar();
+      }
+      var sc = $('#scroll');
+      if (sc) sc.scrollTo({ top: snap.scrollTop, behavior: 'smooth' });
+    } else {
+      openFile(snap.path, { scrollTop: snap.scrollTop, sheetIndex: snap.sheetIndex, variant: snap.variant });
+    }
+  }
+  function navGoBack() {
+    if (!state.navBack.length) return;
+    var cur = currentNavSnapshot();
+    var target = state.navBack.pop();
+    if (cur) {
+      state.navForward.push(cur);
+      if (state.navForward.length > 40) state.navForward.shift();
+    }
+    syncNavButtons();
+    restoreNavSnapshot(target);
+  }
+  function navGoForward() {
+    if (!state.navForward.length) return;
+    var cur = currentNavSnapshot();
+    var target = state.navForward.pop();
+    if (cur) {
+      state.navBack.push(cur);
+      if (state.navBack.length > 40) state.navBack.shift();
+    }
+    syncNavButtons();
+    restoreNavSnapshot(target);
+  }
+
+  function hideLinkTip() {
+    state.tipTarget = null;
+    var tip = $('#linkTip');
+    if (tip) tip.classList.add('hidden');
+  }
+  function resolveJumpMeta(el) {
+    if (!el) return null;
+    var kind = el.getAttribute('data-qd-jump');
+    var source = el.getAttribute('data-qd-source') || 'native';
+    var target = el.getAttribute('data-qd-target') || '';
+    var label = el.getAttribute('data-qd-label') || '';
+    var preview = el.getAttribute('data-qd-preview') || '';
+    if (!kind && el.tagName === 'A' && el.hasAttribute('href')) {
+      var href = (el.getAttribute('href') || '').trim();
+      if (!href) return null;
+      source = 'native';
+      if (href.charAt(0) === '#') {
+        kind = 'anchor'; target = href.slice(1);
+        label = '跳至文档内位置 #' + target;
+      } else if (isExternalUrl(href)) {
+        kind = 'url'; target = href; label = href;
+      } else {
+        kind = 'local'; target = href; label = '打开本地文件 ' + href;
+      }
+    }
+    if (!kind) return null;
+    if (!label) label = target || '跳转';
+    return { kind: kind, source: source, target: target, label: label, preview: preview };
+  }
+  function showLinkTip(el, clientX, clientY) {
+    var tip = $('#linkTip');
+    if (!tip) return;
+    var meta = resolveJumpMeta(el);
+    if (!meta) { hideLinkTip(); return; }
+    var badgeCls = meta.source === 'smart' ? 'smart' : 'native';
+    var badgeText = meta.source === 'smart' ? '智能匹配' : '原链接';
+    var html = '<div class="link-tip-head">' +
+      '<span class="link-tip-key">' + esc(JUMP_KEY_LABEL) + '</span>' +
+      '<span class="link-tip-badge ' + badgeCls + '">' + badgeText + '</span>' +
+      '</div>' +
+      '<div class="link-tip-target">' + esc(meta.label) + '</div>' +
+      (meta.preview ? '<div class="link-tip-preview">' + esc(meta.preview) + '</div>' : '');
+    tip.innerHTML = html;
+    tip.classList.remove('hidden');
+    positionLinkTip(clientX, clientY);
+  }
+  function positionLinkTip(clientX, clientY) {
+    var tip = $('#linkTip');
+    if (!tip || tip.classList.contains('hidden')) return;
+    var w = tip.offsetWidth || 240;
+    var h = tip.offsetHeight || 56;
+    var vw = window.innerWidth || 800;
+    var vh = window.innerHeight || 600;
+    var x = clientX + 12;
+    var y = clientY + 18;
+    if (x + w > vw - 10) x = Math.max(10, vw - w - 10);
+    if (y + h > vh - 10) y = Math.max(10, clientY - h - 12);
+    tip.style.left = x + 'px';
+    tip.style.top = y + 'px';
+  }
+
+  function jumpToSlide(idx) {
+    var card = $('.slide-card[data-slide-index="' + idx + '"]');
+    if (!card) { toast('未找到目标幻灯片'); return; }
+    scrollAndFlash(card, 'start');
+  }
+  async function jumpToPdfPage(pageNum) {
+    if (!state.pdfDoc || !state.pdfPages.length) return;
+    var num = Math.max(1, Math.min(state.pdfPages.length, Number(pageNum) || 1));
+    var entry = state.pdfPages[num - 1];
+    if (!entry) return;
+    entry.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (!entry.rendered) await renderPdfPage(entry);
+    flashTarget(entry.el);
+  }
+  async function jumpToSmartPdfToc(printedPage, titleText) {
+    if (!state.pdfDoc) return;
+    var cleanTitle = norm(titleText);
+    // 1. Prefer exact PDF outline match if available
+    if (cleanTitle && state.outline && state.outline.length) {
+      for (var i = 0; i < state.outline.length; i++) {
+        var ot = norm(state.outline[i].title || '');
+        if (ot && (ot === cleanTitle || ot.indexOf(cleanTitle) >= 0 || cleanTitle.indexOf(ot) >= 0)) {
+          var pnum = await resolvePdfPage(state.outline[i].dest);
+          await jumpToPdfPage(pnum);
+          return;
+        }
+      }
+    }
+    // 2. Account for front-matter offset (cover + TOC pages) by checking printedPage..printedPage+8
+    var targetPage = Math.max(1, Math.min(state.pdfDoc.numPages, Number(printedPage) || 1));
+    if (cleanTitle.length >= 3) {
+      var probe = cleanTitle.slice(0, Math.min(cleanTitle.length, 16));
+      var maxScan = Math.min(state.pdfDoc.numPages, targetPage + 8);
+      for (var pn = targetPage; pn <= maxScan; pn++) {
+        try {
+          var pg = await state.pdfDoc.getPage(pn);
+          var tc = await pg.getTextContent();
+          var joined = norm((tc.items || []).map(function (it) { return it.str || ''; }).join(''));
+          if (joined.indexOf(probe) >= 0) {
+            await jumpToPdfPage(pn);
+            return;
+          }
+        } catch (e) { /* continue */ }
+      }
+    }
+    await jumpToPdfPage(targetPage);
+  }
+  async function ensurePdfRefsIndex() {
+    if (state.pdfRefs) return state.pdfRefs;
+    if (state.pdfRefsPromise) return state.pdfRefsPromise;
+    state.pdfRefsPromise = (async function () {
+      var map = new Map();
+      if (!state.pdfDoc) return map;
+      var total = state.pdfDoc.numPages;
+      var startPage = Math.max(1, total - Math.min(12, total) + 1);
+      for (var pn = startPage; pn <= total; pn++) {
+        try {
+          var pg = await state.pdfDoc.getPage(pn);
+          var tc = await pg.getTextContent();
+          var lines = groupPdfTextLines(tc.items || []);
+          for (var li = 0; li < lines.length; li++) {
+            var txt = lines[li].text.trim();
+            var m = txt.match(/^[\[\【](\d{1,3})[\]\】]\s*(.+)/);
+            if (m && !map.has(m[1])) {
+              var next = (lines[li + 1] && !/^[\[\【]\d+[\]\】]/.test(lines[li + 1].text.trim())) ? (' ' + lines[li + 1].text.trim()) : '';
+              map.set(m[1], { pageNum: pn, text: (txt + next).slice(0, 180) });
+            }
+          }
+        } catch (e) { /* ignore */ }
+      }
+      state.pdfRefs = map;
+      return map;
+    })();
+    return state.pdfRefsPromise;
+  }
+  function findAnchorElement(anchor) {
+    if (!anchor) return null;
+    var clean = String(anchor).replace(/^#/, '');
+    var decoded = clean;
+    try { decoded = decodeURIComponent(clean); } catch (e) { /* keep */ }
+    var doc = $('#doc');
+    if (!doc) return null;
+    var candidates = [clean, decoded];
+    for (var i = 0; i < candidates.length; i++) {
+      var id = candidates[i];
+      if (!id) continue;
+      var byId = document.getElementById(id);
+      if (byId && doc.contains(byId)) return byId;
+      var byAttr = $$('[id],[name],[data-anchor]', doc).filter(function (el) {
+        return el.id === id || el.getAttribute('name') === id || el.getAttribute('data-anchor') === id;
+      })[0];
+      if (byAttr) return byAttr;
+    }
+    // Fallback: match heading text or slug
+    var wantSlug = slugifyHeading(decoded);
+    var wantNorm = norm(decoded).toLowerCase();
+    var headings = $$('h1,h2,h3,h4,h5,h6,[data-block-id]', doc);
+    for (var j = 0; j < headings.length; j++) {
+      var h = headings[j];
+      var ht = (h.textContent || '').trim();
+      if (!ht) continue;
+      if (slugifyHeading(ht) === wantSlug || norm(ht).toLowerCase() === wantNorm) return h;
+    }
+    return null;
+  }
+  function jumpToAnchorInCurrentDoc(anchor, recordHistory) {
+    if (!anchor) return false;
+    var el = findAnchorElement(anchor);
+    if (!el) return false;
+    if (recordHistory) pushNavHistory();
+    scrollAndFlash(el, 'center');
+    return true;
+  }
+  function colIndexFromLetters(letters) {
+    var s = String(letters || '').toUpperCase();
+    var n = 0;
+    for (var i = 0; i < s.length; i++) n = n * 26 + (s.charCodeAt(i) - 64);
+    return Math.max(0, n - 1);
+  }
+  function jumpToSheetCell(target) {
+    var raw = String(target || '').trim().replace(/^#/, '');
+    var sheetName = '';
+    var cellRef = raw;
+    var bang = raw.indexOf('!');
+    if (bang >= 0) {
+      sheetName = raw.slice(0, bang).replace(/^'|'$/g, '');
+      cellRef = raw.slice(bang + 1);
+    }
+    var m = cellRef.match(/^\$?([A-Za-z]+)\$?(\d+)/);
+    if (!m) { toast('无法定位单元格：' + raw); return; }
+    var col = colIndexFromLetters(m[1]);
+    var row = Math.max(0, Number(m[2]) - 1);
+    if (sheetName && state.sheets) {
+      var idx = -1;
+      for (var i = 0; i < state.sheets.length; i++) {
+        if (state.sheets[i].name.toLowerCase() === sheetName.toLowerCase()) { idx = i; break; }
+      }
+      if (idx >= 0 && idx !== state.currentSheet) {
+        state.currentSheet = idx;
+        renderSheet(); renderSheetBar();
+      }
+    }
+    if (row >= state.sheetRowLimit) {
+      state.sheetRowLimit = row + 100;
+      renderSheet();
+    }
+    var cellEl = $('#sheetTable .cell[data-r="' + row + '"][data-c="' + col + '"]');
+    if (cellEl) scrollAndFlash(cellEl, 'center');
+    else toast('未找到单元格 ' + raw);
+  }
+
+  async function executeJump(el) {
+    var meta = resolveJumpMeta(el);
+    if (!meta) return;
+    hideLinkTip();
+
+    if (meta.kind === 'url') {
+      var targetUrl = String(meta.target || '').trim();
+      if (/^https?:\/\//i.test(targetUrl)) {
+        try {
+          var s = window.sidecar;
+          if (s && s.ui && typeof s.ui.toggleAuxPane === 'function' && window.parent && window.parent !== window) {
+            s.ui.toggleAuxPane({ tabType: 'browserView', uri: targetUrl });
+            toast('已在内置浏览器打开链接');
+            return;
+          }
+        } catch (e) { /* fall back below */ }
+        try {
+          if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.openExternal === 'function') {
+            window.sidecar.ui.openExternal(targetUrl);
+            toast('已打开链接');
+            return;
+          }
+          window.open(targetUrl, '_blank', 'noopener,noreferrer');
+          toast('已打开链接');
+          return;
+        } catch (e2) { /* fall back to backend open-url */ }
+      }
+      toast('正在打开链接…');
+      try {
+        await apiPost('/api/open-url', { url: targetUrl });
+        toast('已打开链接');
+      } catch (err) {
+        toast('打开链接失败：' + ((err && err.message) || '未知错误'));
+      }
+      return;
+    }
+
+    if (meta.kind === 'local') {
+      try {
+        var resolved = await apiPost('/api/file/resolve-link', { basePath: state.path, href: meta.target });
+        if (!resolved.exists) {
+          toast('目标文件不存在：' + (resolved.name || meta.target));
+          return;
+        }
+        if (resolved.sameFile && resolved.anchor) {
+          if (!jumpToAnchorInCurrentDoc(resolved.anchor, true)) toast('未找到锚点 #' + resolved.anchor);
+          return;
+        }
+        if (resolved.inQuickDoc) {
+          pushNavHistory();
+          await openFile(resolved.resolvedPath, { anchor: resolved.anchor || '' });
+        } else {
+          toast('正在用系统默认应用打开…');
+          await apiPost('/api/file/open-external', { path: resolved.resolvedPath });
+          toast('已用系统默认应用打开');
+        }
+      } catch (err) {
+        toast('跳转失败：' + ((err && err.message) || '路径不允许访问'));
+      }
+      return;
+    }
+
+    if (meta.kind === 'anchor') {
+      if (!jumpToAnchorInCurrentDoc(meta.target, true)) {
+        toast('未找到文档内目标：' + meta.target);
+      }
+      return;
+    }
+
+    if (meta.kind === 'block') {
+      var blk = $('[data-block-id="' + meta.target + '"]');
+      if (blk) {
+        pushNavHistory();
+        scrollAndFlash(blk, 'start');
+      } else {
+        toast('未找到目标章节');
+      }
+      return;
+    }
+
+    if (meta.kind === 'ref') {
+      var refInfo = state.docxRefs && state.docxRefs.get(String(meta.target));
+      if (refInfo && refInfo.el) {
+        pushNavHistory();
+        scrollAndFlash(refInfo.el, 'center');
+      } else {
+        toast('未在文末找到参考文献 [' + meta.target + ']');
+      }
+      return;
+    }
+
+    if (meta.kind === 'pdf-dest') {
+      pushNavHistory();
+      var pnum = await resolvePdfPage(el._pdfDest != null ? el._pdfDest : meta.target);
+      await jumpToPdfPage(pnum);
+      return;
+    }
+
+    if (meta.kind === 'pdf-page') {
+      pushNavHistory();
+      await jumpToPdfPage(Number(meta.target));
+      return;
+    }
+
+    if (meta.kind === 'pdf-smart-toc') {
+      pushNavHistory();
+      await jumpToSmartPdfToc(Number(meta.target), el.getAttribute('data-qd-title') || '');
+      return;
+    }
+
+    if (meta.kind === 'pdf-ref') {
+      var refs = await ensurePdfRefsIndex();
+      var hit = refs.get(String(meta.target));
+      if (hit) {
+        pushNavHistory();
+        await jumpToPdfPage(hit.pageNum);
+      } else {
+        toast('未在文末定位到参考文献 [' + meta.target + ']');
+      }
+      return;
+    }
+
+    if (meta.kind === 'slide') {
+      pushNavHistory();
+      jumpToSlide(Number(meta.target));
+      return;
+    }
+
+    if (meta.kind === 'sheet-cell') {
+      pushNavHistory();
+      jumpToSheetCell(meta.target);
+    }
+  }
+
+  // ---- PDF link layer (native Link annotations + smart TOC & [1] fallback) ----
+  function rectsOverlap(a, b) {
+    var xOverlap = Math.max(0, Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left));
+    var yOverlap = Math.max(0, Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top));
+    var area = xOverlap * yOverlap;
+    var minArea = Math.max(1, Math.min(a.width * a.height, b.width * b.height));
+    return area / minArea > 0.25;
+  }
+  function groupPdfTextLines(items, viewport) {
+    var util = window.pdfjsLib && window.pdfjsLib.Util;
+    var boxes = [];
+    (items || []).forEach(function (it) {
+      if (!it || !it.str) return;
+      if (viewport && util) {
+        var tx = util.transform(viewport.transform, it.transform);
+        var h = Math.sqrt(tx[2] * tx[2] + tx[3] * tx[3]) || 12;
+        var w = Math.max(4, (it.width || 0) * viewport.scale || (it.str.length * h * 0.5));
+        boxes.push({ str: it.str, left: tx[4], top: tx[5] - h, width: w, height: h });
+      } else {
+        var y = (it.transform && it.transform[5]) || 0;
+        var x = (it.transform && it.transform[4]) || 0;
+        boxes.push({ str: it.str, left: x, top: -y, width: it.width || 10, height: 12 });
+      }
+    });
+    boxes.sort(function (a, b) {
+      if (Math.abs(a.top - b.top) > Math.max(a.height, b.height) * 0.45) return a.top - b.top;
+      return a.left - b.left;
+    });
+    var lines = [];
+    boxes.forEach(function (b) {
+      var last = lines[lines.length - 1];
+      if (last && Math.abs(b.top - last.top) <= Math.max(b.height, last.height) * 0.45) {
+        last.items.push(b);
+        last.right = Math.max(last.right, b.left + b.width);
+        last.bottom = Math.max(last.bottom, b.top + b.height);
+        last.top = Math.min(last.top, b.top);
+        last.left = Math.min(last.left, b.left);
+      } else {
+        lines.push({
+          items: [b], left: b.left, top: b.top,
+          right: b.left + b.width, bottom: b.top + b.height, height: b.height
+        });
+      }
+    });
+    lines.forEach(function (ln) {
+      ln.items.sort(function (a, b) { return a.left - b.left; });
+      ln.text = ln.items.map(function (it) { return it.str; }).join('');
+      ln.width = Math.max(8, ln.right - ln.left);
+      ln.height = Math.max(10, ln.bottom - ln.top);
+    });
+    return lines;
+  }
+  async function renderPdfLinks(linkDiv, page, tc, viewport, pageNum) {
+    if (!linkDiv || !page) return;
+    var nativeRects = [];
+    // 1. Native PDF Link annotations
+    try {
+      var annots = await page.getAnnotations();
+      (annots || []).forEach(function (a) {
+        if (!a || a.subtype !== 'Link' || !a.rect) return;
+        var rect = viewport.convertToViewportRectangle(a.rect);
+        var left = Math.min(rect[0], rect[2]);
+        var top = Math.min(rect[1], rect[3]);
+        var width = Math.abs(rect[2] - rect[0]);
+        var height = Math.abs(rect[3] - rect[1]);
+        if (width < 4 || height < 4) return;
+        var box = document.createElement('div');
+        box.className = 'pdf-link-box qd-jump qd-jump-native';
+        box.style.left = left + 'px';
+        box.style.top = top + 'px';
+        box.style.width = width + 'px';
+        box.style.height = height + 'px';
+        box.setAttribute('data-qd-source', 'native');
+        var url = a.url || a.unsafeUrl || '';
+        if (url && isExternalUrl(url)) {
+          box.setAttribute('data-qd-jump', 'url');
+          box.setAttribute('data-qd-target', url);
+          box.setAttribute('data-qd-label', url);
+        } else if (a.dest) {
+          box.setAttribute('data-qd-jump', 'pdf-dest');
+          box._pdfDest = a.dest;
+          box.setAttribute('data-qd-target', typeof a.dest === 'string' ? a.dest : '');
+          box.setAttribute('data-qd-label', '跳至文档内目标页');
+          resolvePdfPage(a.dest).then(function (pn) {
+            box.setAttribute('data-qd-label', '跳至第 ' + pn + ' 页');
+          });
+        } else {
+          return;
+        }
+        nativeRects.push({ left: left, top: top, width: width, height: height });
+        linkDiv.appendChild(box);
+      });
+    } catch (e) { /* ignore annotation errors */ }
+
+    // 2. Smart fallback for plain-text TOC lines & [1] citations (only when not covered by native links)
+    try {
+      var lines = groupPdfTextLines(tc && tc.items, viewport);
+      var totalPages = state.pdfDoc ? state.pdfDoc.numPages : 1;
+      lines.forEach(function (ln) {
+        var text = ln.text.trim();
+        if (!text) return;
+        var lineRect = { left: ln.left, top: ln.top, width: ln.width, height: ln.height };
+        var covered = nativeRects.some(function (nr) { return rectsOverlap(lineRect, nr); });
+
+        // Smart TOC line: "管理学院本科生毕业论文工作管理规定........1"
+        var tocMatch = !covered && text.match(/^(.{2,80}?)\s*(?:[\.·…\-_\u2026]{2,}|\s{3,})\s*(\d{1,4})\s*$/);
+        if (tocMatch) {
+          var title = tocMatch[1].replace(/[\.·…\-_\u2026\s]+$/, '').trim();
+          var pno = Number(tocMatch[2]);
+          if (title.length >= 2 && pno >= 1 && pno <= totalPages + 10) {
+            var box = document.createElement('div');
+            box.className = 'pdf-link-box qd-jump qd-jump-smart';
+            box.style.left = Math.max(0, ln.left - 2) + 'px';
+            box.style.top = Math.max(0, ln.top - 1) + 'px';
+            box.style.width = (ln.width + 4) + 'px';
+            box.style.height = (ln.height + 3) + 'px';
+            box.setAttribute('data-qd-jump', 'pdf-smart-toc');
+            box.setAttribute('data-qd-source', 'smart');
+            box.setAttribute('data-qd-target', String(pno));
+            box.setAttribute('data-qd-title', title);
+            box.setAttribute('data-qd-label', '跳至「' + title.slice(0, 36) + '」（目录页码 ' + pno + '）');
+            linkDiv.appendChild(box);
+            return;
+          }
+        }
+
+        // Smart [1] citation box on non-reference lines
+        if (!covered && !/^[\[\【]\d{1,3}[\]\】]/.test(text)) {
+          ln.items.forEach(function (it) {
+            var cm = it.str.match(/[\[\【](\d{1,3})(?:[,，\-–—]\d{1,3})*[\]\】]/);
+            if (!cm) return;
+            var itRect = { left: it.left, top: it.top, width: Math.max(12, it.width), height: Math.max(10, it.height) };
+            if (nativeRects.some(function (nr) { return rectsOverlap(itRect, nr); })) return;
+            var cbox = document.createElement('div');
+            cbox.className = 'pdf-link-box qd-jump qd-jump-smart';
+            cbox.style.left = itRect.left + 'px';
+            cbox.style.top = itRect.top + 'px';
+            cbox.style.width = itRect.width + 'px';
+            cbox.style.height = itRect.height + 'px';
+            cbox.setAttribute('data-qd-jump', 'pdf-ref');
+            cbox.setAttribute('data-qd-source', 'smart');
+            cbox.setAttribute('data-qd-target', cm[1]);
+            cbox.setAttribute('data-qd-label', '跳至参考文献 [' + cm[1] + ']');
+            linkDiv.appendChild(cbox);
+          });
+        }
+      });
+    } catch (e) { /* ignore smart pdf fallback errors */ }
+    void pageNum;
+  }
+
+  // ---- Shared DOM enhancers: bare URLs & academic [1] citations ----
+  function enhanceBareUrls(root) {
+    if (!root) return;
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    var nodes = [];
+    var n;
+    while ((n = walker.nextNode())) {
+      if (!n.nodeValue || n.nodeValue.indexOf('http') < 0) continue;
+      var p = n.parentElement;
+      if (!p || p.closest('a,[data-qd-jump],script,style,textarea,input')) continue;
+      nodes.push(n);
+    }
+    var urlRe = /https?:\/\/[^\s<>'"()，。；！？、】）]+/g;
+    nodes.forEach(function (textNode) {
+      var val = textNode.nodeValue;
+      urlRe.lastIndex = 0;
+      if (!urlRe.test(val)) return;
+      urlRe.lastIndex = 0;
+      var frag = document.createDocumentFragment();
+      var last = 0, m;
+      while ((m = urlRe.exec(val))) {
+        if (m.index > last) frag.appendChild(document.createTextNode(val.slice(last, m.index)));
+        var url = m[0].replace(/[.,;:!?)]+$/, '');
+        var trailing = m[0].slice(url.length);
+        var sp = document.createElement('span');
+        sp.className = 'qd-inline-url qd-jump qd-jump-smart';
+        sp.setAttribute('data-qd-jump', 'url');
+        sp.setAttribute('data-qd-source', 'smart');
+        sp.setAttribute('data-qd-target', url);
+        sp.setAttribute('data-qd-label', url);
+        sp.textContent = url;
+        frag.appendChild(sp);
+        if (trailing) frag.appendChild(document.createTextNode(trailing));
+        last = m.index + m[0].length;
+      }
+      if (last < val.length) frag.appendChild(document.createTextNode(val.slice(last)));
+      if (textNode.parentNode) textNode.parentNode.replaceChild(frag, textNode);
+    });
+  }
+
+  function indexReferences(root) {
+    var refs = new Map();
+    if (!root) return refs;
+    var blocks = $$('p,li,h1,h2,h3,h4,h5,h6', root);
+    var inRefSection = false;
+    for (var i = 0; i < blocks.length; i++) {
+      var el = blocks[i];
+      var txt = (el.textContent || '').trim();
+      if (!txt) continue;
+      if (/^(参考文献|引用文献|References|Bibliography)\s*$/i.test(txt)) {
+        inRefSection = true;
+        continue;
+      }
+      if (inRefSection && /^(致谢|附录|Appendix|Acknowledgement)/i.test(txt) && txt.length < 20) {
+        inRefSection = false;
+        continue;
+      }
+      var m = txt.match(/^[\[\【](\d{1,3})[\]\】]\s*(.+)/);
+      if (m && (inRefSection || i > blocks.length * 0.45)) {
+        if (!refs.has(m[1])) {
+          el.setAttribute('data-qd-ref-entry', m[1]);
+          refs.set(m[1], { el: el, text: txt.slice(0, 200) });
+        }
+      } else if (inRefSection) {
+        var m2 = txt.match(/^(\d{1,3})[\.、]\s+(.+)/);
+        if (m2 && !refs.has(m2[1])) {
+          el.setAttribute('data-qd-ref-entry', m2[1]);
+          refs.set(m2[1], { el: el, text: txt.slice(0, 200) });
+        }
+      }
+    }
+    return refs;
+  }
+
+  function enhanceSmartCitations(root, refs) {
+    if (!root || !refs || !refs.size) return;
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    var nodes = [];
+    var n;
+    while ((n = walker.nextNode())) {
+      if (!n.nodeValue || !/[\[\【]\d/.test(n.nodeValue)) continue;
+      var p = n.parentElement;
+      if (!p || p.closest('a,[data-qd-jump],[data-qd-ref-entry],code,pre,script,style,textarea')) continue;
+      nodes.push(n);
+    }
+    var citeRe = /[\[\【](\d{1,3}(?:\s*[,，\-–—]\s*\d{1,3})*)[\]\】]/g;
+    nodes.forEach(function (textNode) {
+      var val = textNode.nodeValue;
+      citeRe.lastIndex = 0;
+      var changed = false;
+      var frag = document.createDocumentFragment();
+      var last = 0, m;
+      while ((m = citeRe.exec(val))) {
+        var firstNum = (m[1].match(/\d+/) || [''])[0];
+        var refInfo = firstNum ? refs.get(firstNum) : null;
+        if (!refInfo) continue;
+        changed = true;
+        if (m.index > last) frag.appendChild(document.createTextNode(val.slice(last, m.index)));
+        var sp = document.createElement('span');
+        sp.className = 'qd-cite qd-jump qd-jump-smart';
+        sp.setAttribute('data-qd-jump', 'ref');
+        sp.setAttribute('data-qd-source', 'smart');
+        sp.setAttribute('data-qd-target', firstNum);
+        sp.setAttribute('data-qd-label', '跳至参考文献 [' + firstNum + ']');
+        sp.setAttribute('data-qd-preview', refInfo.text);
+        sp.textContent = m[0];
+        frag.appendChild(sp);
+        last = m.index + m[0].length;
+      }
+      if (!changed) return;
+      if (last < val.length) frag.appendChild(document.createTextNode(val.slice(last)));
+      if (textNode.parentNode) textNode.parentNode.replaceChild(frag, textNode);
+    });
+  }
+
+  // ---- Word (.docx) links: native <a> + smart TOC + smart [1] + bare URLs ----
+  function enhanceDocxLinks(root) {
+    if (!root) return;
+    // 1. Native <a href> rendered by docx-preview
+    $$('a[href]', root).forEach(function (a) {
+      var href = (a.getAttribute('href') || '').trim();
+      if (!href) return;
+      a.classList.add('qd-jump', 'qd-jump-native');
+      a.setAttribute('data-qd-source', 'native');
+      if (href.charAt(0) === '#') {
+        var id = href.slice(1);
+        a.setAttribute('data-qd-jump', 'anchor');
+        a.setAttribute('data-qd-target', id);
+        var tgt = findAnchorElement(id);
+        var tgtBlock = tgt && !(tgt.textContent || '').trim() && tgt.closest ? (tgt.closest('h1,h2,h3,h4,h5,h6,p,li') || tgt) : tgt;
+        var txt = tgtBlock ? (tgtBlock.textContent || '').trim().slice(0, 48) : '';
+        a.setAttribute('data-qd-label', txt ? ('跳至「' + txt + '」') : ('跳至书签 #' + id));
+        var parentP = a.closest('p');
+        if (parentP && /^_Toc/i.test(id)) parentP.classList.add('qd-toc-line', 'qd-jump-native');
+      } else if (isExternalUrl(href)) {
+        a.setAttribute('data-qd-jump', 'url');
+        a.setAttribute('data-qd-target', href);
+        a.setAttribute('data-qd-label', href);
+      } else {
+        a.setAttribute('data-qd-jump', 'local');
+        a.setAttribute('data-qd-target', href);
+        a.setAttribute('data-qd-label', '打开本地文件 ' + href);
+      }
+    });
+
+    // 2. Smart TOC lines (plain text TOC paragraphs without native <a>)
+    var headings = (state.outline || []).map(function (o) {
+      return { id: o.id, text: (o.text || '').trim(), key: norm(o.text || '') };
+    }).filter(function (h) { return h.key.length >= 2; });
+    if (headings.length) {
+      var inToc = false;
+      $$('p', root).forEach(function (p) {
+        if ($('a[href]', p)) return;
+        var raw = (p.textContent || '').trim();
+        if (!raw) return;
+        if (/^(目\s*录|contents|table of contents)$/i.test(raw)) { inToc = true; return; }
+        var tocM = raw.match(/^(.{2,75}?)\s*(?:[\.·…\-_\u2026\t]{2,}|\s{3,})\s*(\d{1,4})\s*$/);
+        if (!tocM && !inToc) return;
+        if (inToc && !tocM && raw.length > 60) { inToc = false; return; }
+        var candTitle = tocM ? tocM[1].replace(/[\.·…\-_\u2026\t\s]+$/, '').trim() : raw.replace(/\s+\d{1,4}$/, '').trim();
+        var candKey = norm(candTitle);
+        if (candKey.length < 2) return;
+        var matched = headings.filter(function (h) {
+          return h.key === candKey || h.key.indexOf(candKey) >= 0 || candKey.indexOf(h.key) >= 0;
+        })[0];
+        if (matched && p.getAttribute('data-block-id') !== matched.id) {
+          p.classList.add('qd-jump', 'qd-jump-smart', 'qd-toc-line');
+          p.setAttribute('data-qd-jump', 'block');
+          p.setAttribute('data-qd-source', 'smart');
+          p.setAttribute('data-qd-target', matched.id);
+          p.setAttribute('data-qd-label', '跳至「' + matched.text.slice(0, 44) + '」');
+        }
+      });
+    }
+
+    // 3. Smart [1] references & bare URLs
+    state.docxRefs = indexReferences(root);
+    enhanceSmartCitations(root, state.docxRefs);
+    enhanceBareUrls(root);
+  }
+
+  // ---- Markdown links: heading slugs + native <a> + smart [1] + bare URLs ----
+  function enhanceMarkdownLinks(paper) {
+    if (!paper) return;
+    var usedSlugs = new Map();
+    $$('h1,h2,h3,h4,h5,h6', paper).forEach(function (h) {
+      var base = slugifyHeading(h.textContent);
+      var count = usedSlugs.get(base) || 0;
+      usedSlugs.set(base, count + 1);
+      var slug = count === 0 ? base : (base + '-' + count);
+      h.id = slug;
+    });
+    $$('a[href]', paper).forEach(function (a) {
+      var href = (a.getAttribute('href') || '').trim();
+      if (!href) return;
+      a.classList.add('qd-jump', 'qd-jump-native');
+      a.setAttribute('data-qd-source', 'native');
+      if (href.charAt(0) === '#') {
+        var anchor = href.slice(1);
+        var dec = anchor;
+        try { dec = decodeURIComponent(anchor); } catch (e) { /* keep */ }
+        a.setAttribute('data-qd-jump', 'anchor');
+        a.setAttribute('data-qd-target', anchor);
+        a.setAttribute('data-qd-label', '跳至 #' + dec);
+      } else if (isExternalUrl(href)) {
+        a.setAttribute('data-qd-jump', 'url');
+        a.setAttribute('data-qd-target', href);
+        a.setAttribute('data-qd-label', href);
+      } else {
+        a.setAttribute('data-qd-jump', 'local');
+        a.setAttribute('data-qd-target', href);
+        a.setAttribute('data-qd-label', '打开本地文件 ' + href);
+      }
+    });
+    state.docxRefs = indexReferences(paper);
+    enhanceSmartCitations(paper, state.docxRefs);
+    enhanceBareUrls(paper);
+  }
+
+  // ---- PPTX item links: native <a:hlinkClick> + smart bare URLs ----
+  function renderPptItemHtml(it) {
+    var text = String((it && it.text) || '');
+    var links = (it && Array.isArray(it.links)) ? it.links : [];
+    if (links.length) {
+      var out = text;
+      var pieces = [];
+      var cursor = 0;
+      links.forEach(function (lk) {
+        var needle = lk.text || '';
+        var idx = needle ? out.indexOf(needle, cursor) : -1;
+        var isSlide = lk.slideIndex != null;
+        var jKind = isSlide ? 'slide' : (isExternalUrl(lk.href) ? 'url' : 'local');
+        var jTarget = isSlide ? String(lk.slideIndex) : String(lk.href || '');
+        var jLabel = lk.tooltip || (isSlide ? ('跳至第 ' + (lk.slideIndex + 1) + ' 页幻灯片') : jTarget);
+        var spanOpen = '<span class="qd-inline-url qd-jump qd-jump-native" data-qd-jump="' + jKind +
+          '" data-qd-source="native" data-qd-target="' + esc(jTarget) + '" data-qd-label="' + esc(jLabel) + '">';
+        if (idx >= 0) {
+          if (idx > cursor) pieces.push(esc(out.slice(cursor, idx)));
+          pieces.push(spanOpen + esc(needle) + '</span>');
+          cursor = idx + needle.length;
+        } else if (cursor === 0 && pieces.length === 0) {
+          pieces.push(spanOpen + esc(out) + '</span>');
+          cursor = out.length;
+        }
+      });
+      if (cursor < out.length) pieces.push(esc(out.slice(cursor)));
+      if (pieces.length) return pieces.join('');
+    }
+    // Smart fallback: bare URLs inside PPT text
+    var urlRe = /https?:\/\/[^\s<>'"()，。；！？、】）]+/g;
+    if (!urlRe.test(text)) return esc(text);
+    urlRe.lastIndex = 0;
+    var parts = [], last = 0, m;
+    while ((m = urlRe.exec(text))) {
+      if (m.index > last) parts.push(esc(text.slice(last, m.index)));
+      var url = m[0].replace(/[.,;:!?)]+$/, '');
+      var trail = m[0].slice(url.length);
+      parts.push('<span class="qd-inline-url qd-jump qd-jump-smart" data-qd-jump="url" data-qd-source="smart" data-qd-target="' + esc(url) + '" data-qd-label="' + esc(url) + '">' + esc(url) + '</span>');
+      if (trail) parts.push(esc(trail));
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) parts.push(esc(text.slice(last)));
+    return parts.join('');
   }
 
   // ------------------------------------------------------------------
@@ -1559,6 +2631,9 @@
       if (sheet) {
         while (sheet.rows.length <= r) sheet.rows.push([]);
         sheet.rows[r][c] = owner.textContent;
+        state.sheetEdits.set(sheet.name + '\0' + r + '\0' + c, {
+          sheet: sheet.name, r: r, c: c, value: owner.textContent
+        });
       }
     }
   }
@@ -1766,7 +2841,7 @@
       var ta = m.ta;
       var v = ta.value;
       ta.value = v.slice(0, m.start) + rep + v.slice(m.end);
-      state.content = ta.value;
+      state.content = applyTextEol(ta.value);
       markDirty();
       runFind(state.findTerm, m.start + rep.length);
       return;
@@ -1796,7 +2871,7 @@
       var flags = state.findCaseSensitive ? 'g' : 'gi';
       var re = new RegExp(escapeRegExp(state.findTerm), flags);
       ta.value = ta.value.replace(re, function () { return rep; });
-      state.content = ta.value;
+      state.content = applyTextEol(ta.value);
       markDirty();
       toast('已替换 ' + count + ' 处');
       runFind(state.findTerm);
@@ -1974,6 +3049,8 @@
         return;
       }
 
+      if (t.closest('#tbBack')) { navGoBack(); return; }
+      if (t.closest('#tbFwd')) { navGoForward(); return; }
       if (t.closest('#tbFile')) { e.stopPropagation(); closeMenus(); toggleFileMenu(); return; }
       if (t.closest('#btnPreview')) {
         if (t.closest('.caret')) {
@@ -1985,7 +3062,7 @@
           syncModeButtons();
           if (state.parse && VARIED_KINDS[state.parse.kind]) renderDoc();
           else if (state.parse && state.parse.kind === 'code') renderCode();
-          else if (state.parse && state.parse.kind === 'markdown') renderMarkdown();
+          else if (state.parse && state.parse.kind === 'markdown') { syncMdBlocksFromContent(); renderMarkdown(); }
           else if (state.parse && state.parse.kind === 'html') renderHtml();
         }
         return;
@@ -2087,6 +3164,59 @@
         }
       });
     }
+    $('#doc').addEventListener('click', function (e) {
+      var jumpEl = e.target && e.target.closest ? e.target.closest('[data-qd-jump], a[href]') : null;
+      if (!jumpEl || !$('#doc').contains(jumpEl)) return;
+      // Always block raw <a> navigation inside sidecar iframe so plain clicks never hijack QuickDoc
+      if (jumpEl.tagName === 'A' || jumpEl.closest('a[href]')) e.preventDefault();
+      // Never jump while selecting text
+      var sel = window.getSelection();
+      if (sel && !sel.isCollapsed && (sel.toString() || '').trim()) return;
+      // Strict Ctrl+Click (Cmd+Click on macOS) for ALL jumps to prevent accidental triggers & preserve editing
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      executeJump(jumpEl);
+    });
+    $('#doc').addEventListener('mouseover', function (e) {
+      if (state.mode === 'edit' && !(e.ctrlKey || e.metaKey)) { hideLinkTip(); return; }
+      var jumpEl = e.target && e.target.closest ? e.target.closest('[data-qd-jump], a[href]') : null;
+      if (!jumpEl || !$('#doc').contains(jumpEl)) {
+        if (state.tipTarget) hideLinkTip();
+        return;
+      }
+      if (state.tipTarget !== jumpEl) {
+        state.tipTarget = jumpEl;
+        showLinkTip(jumpEl, e.clientX, e.clientY);
+        // Lazy-enrich PDF smart citation tooltip with reference text preview on hover
+        if (jumpEl.getAttribute('data-qd-jump') === 'pdf-ref' && !jumpEl.getAttribute('data-qd-preview')) {
+          var refNo = jumpEl.getAttribute('data-qd-target');
+          ensurePdfRefsIndex().then(function (map) {
+            var hit = map && map.get(String(refNo));
+            if (hit) {
+              jumpEl.setAttribute('data-qd-preview', hit.text);
+              jumpEl.setAttribute('data-qd-label', '跳至第 ' + hit.pageNum + ' 页 · 参考文献 [' + refNo + ']');
+              if (state.tipTarget === jumpEl) showLinkTip(jumpEl, e.clientX, e.clientY);
+            }
+          });
+        }
+      }
+    });
+    $('#doc').addEventListener('mousemove', function (e) {
+      if (!state.tipTarget) return;
+      var jumpEl = e.target && e.target.closest ? e.target.closest('[data-qd-jump], a[href]') : null;
+      if (jumpEl !== state.tipTarget) {
+        if (jumpEl && $('#doc').contains(jumpEl) && state.mode !== 'edit') {
+          state.tipTarget = jumpEl;
+          showLinkTip(jumpEl, e.clientX, e.clientY);
+        } else {
+          hideLinkTip();
+        }
+        return;
+      }
+      positionLinkTip(e.clientX, e.clientY);
+    });
+    $('#doc').addEventListener('mouseleave', hideLinkTip);
     $('#doc').addEventListener('dblclick', onDocDblClick);
     $('#doc').addEventListener('input', onDocInput);
     $('#findInput').addEventListener('input', function () { runFind(this.value); });
@@ -2116,6 +3246,10 @@
 
     document.addEventListener('keydown', function (e) {
       var mod = e.ctrlKey || e.metaKey;
+      if (e.altKey && !mod && !e.shiftKey) {
+        if (e.key === 'ArrowLeft') { e.preventDefault(); navGoBack(); return; }
+        if (e.key === 'ArrowRight') { e.preventDefault(); navGoForward(); return; }
+      }
       if (!mod && e.key === 'Escape') {
         if (!$('#switcher').classList.contains('hidden')) { closeSwitcher(); return; }
         if (!$('#findbar').classList.contains('hidden')) { closeFind(); return; }
@@ -2164,6 +3298,7 @@
     document.addEventListener('mouseup', function () { setTimeout(onSelectionChange, 0); });
     $('#scroll').addEventListener('scroll', function () {
       hideQuote();
+      hideLinkTip();
       if (state.pdfPages.length) {
         var top = $('#scroll').getBoundingClientRect().top;
         var best = 1;
