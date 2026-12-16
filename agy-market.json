@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "pluginRoot": ".",
+  "categories": [
+    "productivity",
+    "writing-knowledge",
+    "developer-tools",
+    "creative-media"
+  ],
+  "tags": [
+    "document-viewer",
+    "office-editor",
+    "docx",
+    "pptx",
+    "xlsx",
+    "pdf",
+    "markdown",
+    "sidecar-ui"
+  ],
+  "minAntigravityVersion": "2.0.0",
+  "platforms": [
+    "win32",
+    "darwin",
+    "linux"
+  ],
+  "releaseAsset": "antigravity-quickdoc.tar.gz"
+}
