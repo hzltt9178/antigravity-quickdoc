@@ -36,6 +36,7 @@
     dirty: false, edits: new Map(), noteEdits: new Map(),
     zoom: 1, rotate: 0, bgIndex: 0,
     outline: [], pdfDoc: null, pdfPages: [], pdfContainer: null, pdfTask: null,
+    pdfRenderSeq: 0, pdfJumpSeq: 0,
     pdfRefs: null, pdfRefsPromise: null, docxRefs: new Map(),
     navBack: [], navForward: [], tipTarget: null,
     drawerOpen: false, watchTimer: 0, watchInFlight: false, watchSeq: 0,
@@ -358,6 +359,8 @@
     state.mode = 'preview'; state.variant = 'fast'; state.sourceMode = false;
     state.dirty = false; state.edits.clear(); state.noteEdits.clear();
     state.zoom = 1; state.rotate = 0; state.bgIndex = 0;
+    if (pdfObserver) { try { pdfObserver.disconnect(); } catch (e) { /* ignore */ } pdfObserver = null; }
+    state.pdfRenderSeq++; state.pdfJumpSeq++;
     state.outline = []; state.pdfDoc = null; state.pdfPages = []; state.pdfContainer = null; state.pdfTask = null;
     state.pdfRefs = null; state.pdfRefsPromise = null; state.docxRefs = new Map();
     state.mdPrefix = ''; state.mdBlocks = null; state.findTerm = ''; state.findMatches = [];
@@ -436,6 +439,8 @@
       startFileWatch();
       if (opts.anchor) {
         requestAnimationFrame(function () { jumpToAnchorInCurrentDoc(opts.anchor, false); });
+      } else if (opts.pdfPage && state.pdfDoc) {
+        await jumpToPdfPage(opts.pdfPage, { offsetY: opts.pdfOffsetY || 0, instant: true, flash: false });
       } else if (opts.scrollTop != null) {
         requestAnimationFrame(function () { $('#scroll').scrollTop = opts.scrollTop; });
       }
@@ -667,7 +672,7 @@
         pdf = await task2.promise;
       }
       state.pdfDoc = pdf;
-      renderPdfPages(container, pdf);
+      await renderPdfPages(container, pdf);
     } catch (e) {
       var errMsg = (e && e.name === 'AbortError') ? 'PDF 加载或 Office 转换超时，请点击右上角 ↗ 用系统应用打开' : (e && e.message) || 'PDF 加载失败';
       container.innerHTML = '<div class="err">' + esc(errMsg) +
@@ -676,27 +681,125 @@
       if (timer) clearTimeout(timer);
     }
   }
-  function renderPdfPages(container, pdf) {
+  function pdfScale() {
+    return Math.max(0.5, Math.min(3, state.zoom)) * 1.25;
+  }
+  function flattenPdfOutline(items, level, out) {
+    out = out || [];
+    var lvl = Math.min(4, Math.max(1, level || 1));
+    (items || []).forEach(function (o) {
+      if (!o) return;
+      out.push({ title: o.title || '未命名章节', dest: o.dest, level: lvl, kind: 'pdf' });
+      if (Array.isArray(o.items) && o.items.length) {
+        flattenPdfOutline(o.items, lvl + 1, out);
+      }
+    });
+    return out;
+  }
+  function applyPdfHolderSize(entry, newW, newH) {
+    var holder = entry && entry.el;
+    if (!holder || !(newW > 0) || !(newH > 0)) return;
+    var sc = $('#scroll');
+    var scRect = sc ? sc.getBoundingClientRect() : null;
+    var hRectBefore = sc ? holder.getBoundingClientRect() : null;
+    var isStrictlyAbove = !!(scRect && hRectBefore && hRectBefore.bottom <= scRect.top + 2);
+    var oldRectH = hRectBefore ? hRectBefore.height : 0;
+    holder.style.width = newW + 'px';
+    holder.style.height = newH + 'px';
+    entry.width = newW;
+    entry.height = newH;
+    entry.sized = true;
+    if (isStrictlyAbove && sc) {
+      var newRectH = holder.getBoundingClientRect().height;
+      var delta = newRectH - oldRectH;
+      if (Math.abs(delta) > 0.5) {
+        sc.scrollTop = Math.max(0, sc.scrollTop + delta);
+      }
+    }
+  }
+  function measureRemainingPdfPages(pdf, scale, renderSeq) {
+    if (!pdf || pdf.numPages <= 1) return;
+    var idx = 2;
+    var total = pdf.numPages;
+    function step() {
+      if (renderSeq !== state.pdfRenderSeq || state.pdfDoc !== pdf) return;
+      var batch = [];
+      for (var n = 0; n < 10 && idx <= total; n++, idx++) {
+        var entry = state.pdfPages[idx - 1];
+        if (!entry || entry.sized || entry.rendered) continue;
+        batch.push(entry);
+      }
+      if (!batch.length) {
+        if (idx <= total) setTimeout(step, 0);
+        return;
+      }
+      Promise.all(batch.map(function (entry) {
+        return pdf.getPage(entry.pageNum).then(function (pg) {
+          if (renderSeq !== state.pdfRenderSeq || entry.rendered) return;
+          var vp = pg.getViewport({ scale: scale });
+          entry.viewport = vp;
+          if (Math.abs(vp.width - entry.width) > 0.5 || Math.abs(vp.height - entry.height) > 0.5) {
+            applyPdfHolderSize(entry, vp.width, vp.height);
+          } else {
+            entry.sized = true;
+          }
+        }).catch(function () { /* ignore individual page metadata error */ });
+      })).then(function () {
+        if (idx <= total && renderSeq === state.pdfRenderSeq) setTimeout(step, 0);
+      });
+    }
+    setTimeout(step, 0);
+  }
+  async function renderPdfPages(container, pdf) {
+    var renderSeq = ++state.pdfRenderSeq;
     state.pdfPages = [];
+    var scale = pdfScale();
+    var defaultW = Math.round(595 * scale);
+    var defaultH = Math.round(842 * scale);
+    var firstVp = null;
+    try {
+      var firstPage = await pdf.getPage(1);
+      if (renderSeq !== state.pdfRenderSeq) return;
+      firstVp = firstPage.getViewport({ scale: scale });
+      if (firstVp && firstVp.width > 0 && firstVp.height > 0) {
+        defaultW = firstVp.width;
+        defaultH = firstVp.height;
+      }
+    } catch (e) { /* fallback to A4 estimate */ }
+    if (renderSeq !== state.pdfRenderSeq) return;
+
     container.innerHTML = '<div class="pdf-pages" id="pdfPages"></div>';
     var pages = $('#pdfPages', container);
     for (var i = 1; i <= pdf.numPages; i++) {
       var holder = document.createElement('div');
       holder.className = 'pdf-page';
       holder.setAttribute('data-page', i);
+      holder.style.width = defaultW + 'px';
+      holder.style.height = defaultH + 'px';
       holder.innerHTML = '<div class="pdf-page-placeholder">第 ' + i + ' 页</div>';
       pages.appendChild(holder);
-      state.pdfPages.push({ el: holder, pageNum: i, rendered: false });
+      state.pdfPages.push({
+        el: holder,
+        pageNum: i,
+        rendered: false,
+        renderPromise: null,
+        width: defaultW,
+        height: defaultH,
+        viewport: i === 1 ? firstVp : null,
+        sized: i === 1
+      });
     }
     var pg = $('#tbPage');
     if (pg) pg.textContent = '1/' + pdf.numPages;
     try {
       pdf.getOutline().then(function (outline) {
-        state.outline = (outline || []).map(function (o) { return { title: o.title, dest: o.dest, kind: 'pdf' }; });
+        if (renderSeq !== state.pdfRenderSeq) return;
+        state.outline = flattenPdfOutline(outline || [], 1);
         buildDrawer();
       }).catch(function () { /* ignore */ });
     } catch (e) { /* ignore */ }
     setupPdfObserver();
+    measureRemainingPdfPages(pdf, scale, renderSeq);
   }
   var pdfObserver = null;
   function setupPdfObserver() {
@@ -709,46 +812,61 @@
       entries.forEach(function (en) {
         if (!en.isIntersecting) return;
         var num = +en.target.getAttribute('data-page');
-        var entry = state.pdfPages.filter(function (p) { return p.pageNum === num; })[0];
-        if (entry) { renderPdfPage(entry); pdfObserver.unobserve(en.target); }
+        var entry = state.pdfPages[num - 1];
+        if (entry && entry.pageNum === num) { renderPdfPage(entry); pdfObserver.unobserve(en.target); }
       });
     }, { root: $('#scroll'), rootMargin: '400px 0px' });
     state.pdfPages.forEach(function (p) { pdfObserver.observe(p.el); });
   }
   async function renderPdfPage(entry) {
-    if (entry.rendered || !state.pdfDoc) return;
-    entry.rendered = true;
-    try {
-      var page = await state.pdfDoc.getPage(entry.pageNum);
-      var scale = Math.max(0.5, Math.min(3, state.zoom)) * 1.25;
-      var viewport = page.getViewport({ scale: scale });
-      var holder = entry.el;
-      holder.innerHTML = '';
-      var canvas = document.createElement('canvas');
-      canvas.className = 'pdf-canvas';
-      canvas.width = Math.floor(viewport.width);
-      canvas.height = Math.floor(viewport.height);
-      canvas.style.width = viewport.width + 'px';
-      canvas.style.height = viewport.height + 'px';
-      var textDiv = document.createElement('div');
-      textDiv.className = 'pdf-text-layer';
-      textDiv.style.width = viewport.width + 'px';
-      textDiv.style.height = viewport.height + 'px';
-      var linkDiv = document.createElement('div');
-      linkDiv.className = 'pdf-link-layer';
-      linkDiv.style.width = viewport.width + 'px';
-      linkDiv.style.height = viewport.height + 'px';
-      holder.appendChild(canvas);
-      holder.appendChild(textDiv);
-      holder.appendChild(linkDiv);
-      await page.render({ canvasContext: canvas.getContext('2d'), viewport: viewport }).promise;
-      var tc = await page.getTextContent();
-      renderTextLayer(textDiv, tc, viewport);
-      await renderPdfLinks(linkDiv, page, tc, viewport, entry.pageNum);
-    } catch (e) {
-      entry.rendered = false;
-      entry.el.innerHTML = '<div class="err">此页渲染失败</div>';
-    }
+    if (!entry || !state.pdfDoc) return;
+    if (entry.rendered && !entry.renderPromise) return;
+    if (entry.renderPromise) return entry.renderPromise;
+    var renderSeq = state.pdfRenderSeq;
+    entry.renderPromise = (async function () {
+      try {
+        var page = await state.pdfDoc.getPage(entry.pageNum);
+        if (renderSeq !== state.pdfRenderSeq || !state.pdfDoc) return;
+        var scale = pdfScale();
+        var viewport = page.getViewport({ scale: scale });
+        entry.viewport = viewport;
+        applyPdfHolderSize(entry, viewport.width, viewport.height);
+        var holder = entry.el;
+        holder.innerHTML = '';
+        var canvas = document.createElement('canvas');
+        canvas.className = 'pdf-canvas';
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+        canvas.style.width = viewport.width + 'px';
+        canvas.style.height = viewport.height + 'px';
+        var textDiv = document.createElement('div');
+        textDiv.className = 'pdf-text-layer';
+        textDiv.style.width = viewport.width + 'px';
+        textDiv.style.height = viewport.height + 'px';
+        var linkDiv = document.createElement('div');
+        linkDiv.className = 'pdf-link-layer';
+        linkDiv.style.width = viewport.width + 'px';
+        linkDiv.style.height = viewport.height + 'px';
+        holder.appendChild(canvas);
+        holder.appendChild(textDiv);
+        holder.appendChild(linkDiv);
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport: viewport }).promise;
+        if (renderSeq !== state.pdfRenderSeq) return;
+        var tc = await page.getTextContent();
+        if (renderSeq !== state.pdfRenderSeq) return;
+        renderTextLayer(textDiv, tc, viewport);
+        await renderPdfLinks(linkDiv, page, tc, viewport, entry.pageNum);
+        entry.rendered = true;
+      } catch (e) {
+        if (renderSeq === state.pdfRenderSeq) {
+          entry.rendered = false;
+          entry.el.innerHTML = '<div class="err">此页渲染失败</div>';
+        }
+      } finally {
+        entry.renderPromise = null;
+      }
+    })();
+    return entry.renderPromise;
   }
   function renderTextLayer(div, tc, viewport) {
     var util = window.pdfjsLib.Util;
@@ -1575,13 +1693,14 @@
         html += '<button class="drawer-item thumb" data-outline-i="' + i + '">' +
           '<span class="thumb-no">' + (it.index + 1) + '</span><span class="thumb-title">' + esc(it.title) + '</span></button>';
       } else if (it.kind === 'pdf') {
-        html += '<button class="drawer-item" data-outline-i="' + i + '">' + esc(it.title) + '</button>';
+        html += '<button class="drawer-item lvl-' + (it.level || 1) + '" data-outline-i="' + i + '">' + esc(it.title) + '</button>';
       } else {
         html += '<button class="drawer-item lvl-' + (it.level || 1) + '" data-outline-i="' + i + '">' + esc(it.text || '') + '</button>';
       }
     });
     html += '</div>';
     d.innerHTML = html;
+    d.classList.remove('hidden');
     h.classList.remove('hidden');
   }
   function toggleDrawer() {
@@ -1604,8 +1723,8 @@
     if (it.kind === 'ppt') {
       jumpToSlide(it.index);
     } else if (it.kind === 'pdf') {
-      resolvePdfPage(it.dest).then(function (num) {
-        jumpToPdfPage(num);
+      resolvePdfDest(it.dest).then(function (info) {
+        jumpToPdfPage(info.pageNum, { topPdfY: info.topPdfY });
       });
     } else if (state.parse && state.parse.kind === 'markdown') {
       var blocks = $$('#doc [data-md-block]');
@@ -1616,18 +1735,36 @@
       if (el) scrollAndFlash(el);
     }
   }
-  async function resolvePdfPage(dest) {
+  async function resolvePdfDest(dest) {
     try {
-      if (!state.pdfDoc) return 1;
+      if (!state.pdfDoc) return { pageNum: 1, topPdfY: null };
       var d = dest;
       if (typeof d === 'string') d = await state.pdfDoc.getDestination(d);
-      if (Array.isArray(d) && d[0]) {
-        if (typeof d[0] === 'number') return Math.max(1, d[0] + 1);
-        var idx = await state.pdfDoc.getPageIndex(d[0]);
-        return Math.max(1, idx + 1);
+      if (Array.isArray(d) && d[0] != null) {
+        var pageNum = 1;
+        if (typeof d[0] === 'number') {
+          pageNum = Math.max(1, d[0] + 1);
+        } else {
+          var idx = await state.pdfDoc.getPageIndex(d[0]);
+          pageNum = Math.max(1, idx + 1);
+        }
+        var fitName = d[1] && typeof d[1] === 'object' ? d[1].name : (typeof d[1] === 'string' ? d[1] : '');
+        var topPdfY = null;
+        if (fitName === 'XYZ' && typeof d[3] === 'number' && isFinite(d[3])) {
+          topPdfY = d[3];
+        } else if ((fitName === 'FitH' || fitName === 'FitBH') && typeof d[2] === 'number' && isFinite(d[2])) {
+          topPdfY = d[2];
+        } else if (fitName === 'FitR' && typeof d[5] === 'number' && isFinite(d[5])) {
+          topPdfY = d[5];
+        }
+        return { pageNum: pageNum, topPdfY: topPdfY };
       }
     } catch (e) { /* ignore */ }
-    return 1;
+    return { pageNum: 1, topPdfY: null };
+  }
+  async function resolvePdfPage(dest) {
+    var info = await resolvePdfDest(dest);
+    return info.pageNum;
   }
 
   // ------------------------------------------------------------------
@@ -1672,16 +1809,39 @@
     flashTarget(target);
   }
 
+  function getCurrentPdfPosition() {
+    var sc = $('#scroll');
+    if (!sc || !state.pdfPages.length) return { pdfPage: 1, pdfOffsetY: 0 };
+    var top = sc.getBoundingClientRect().top;
+    var bestEntry = state.pdfPages[0];
+    state.pdfPages.forEach(function (p) {
+      if (p.el.getBoundingClientRect().top - top <= 80) bestEntry = p;
+    });
+    var offsetY = Math.max(0, Math.round(top - bestEntry.el.getBoundingClientRect().top));
+    return { pdfPage: bestEntry.pageNum, pdfOffsetY: offsetY };
+  }
+  function updatePdfPageIndicator() {
+    if (!state.pdfPages.length) return;
+    var pos = getCurrentPdfPosition();
+    var pg = $('#tbPage');
+    if (pg) pg.textContent = pos.pdfPage + '/' + state.pdfPages.length;
+  }
   function currentNavSnapshot() {
     if (!state.path) return null;
     var sc = $('#scroll');
-    return {
+    var snap = {
       path: state.path,
       scrollTop: sc ? sc.scrollTop : 0,
       sheetIndex: state.currentSheet || 0,
       variant: state.variant || 'fast',
       label: (state.meta && state.meta.name) || ''
     };
+    if (state.pdfDoc && state.pdfPages.length) {
+      var pos = getCurrentPdfPosition();
+      snap.pdfPage = pos.pdfPage;
+      snap.pdfOffsetY = pos.pdfOffsetY;
+    }
+    return snap;
   }
   function syncNavButtons() {
     var hasAny = state.navBack.length > 0 || state.navForward.length > 0;
@@ -1704,7 +1864,10 @@
     var snap = currentNavSnapshot();
     if (!snap) return;
     var top = state.navBack[state.navBack.length - 1];
-    if (top && top.path === snap.path && Math.abs(top.scrollTop - snap.scrollTop) < 12 && top.sheetIndex === snap.sheetIndex) {
+    if (top && top.path === snap.path && top.sheetIndex === snap.sheetIndex &&
+        (snap.pdfPage != null
+          ? (top.pdfPage === snap.pdfPage && Math.abs((top.pdfOffsetY || 0) - (snap.pdfOffsetY || 0)) < 12)
+          : Math.abs(top.scrollTop - snap.scrollTop) < 12)) {
       return;
     }
     state.navBack.push(snap);
@@ -1715,6 +1878,10 @@
   function restoreNavSnapshot(snap) {
     if (!snap || !snap.path) return;
     if (snap.path === state.path && state.meta) {
+      if (state.pdfDoc && snap.pdfPage) {
+        jumpToPdfPage(snap.pdfPage, { offsetY: snap.pdfOffsetY || 0, instant: true, flash: false });
+        return;
+      }
       if (state.parse && state.parse.kind === 'sheet' && snap.sheetIndex !== state.currentSheet) {
         state.currentSheet = snap.sheetIndex;
         renderSheet(); renderSheetBar();
@@ -1722,7 +1889,13 @@
       var sc = $('#scroll');
       if (sc) sc.scrollTo({ top: snap.scrollTop, behavior: 'smooth' });
     } else {
-      openFile(snap.path, { scrollTop: snap.scrollTop, sheetIndex: snap.sheetIndex, variant: snap.variant });
+      openFile(snap.path, {
+        scrollTop: snap.scrollTop,
+        pdfPage: snap.pdfPage || null,
+        pdfOffsetY: snap.pdfOffsetY || 0,
+        sheetIndex: snap.sheetIndex,
+        variant: snap.variant
+      });
     }
   }
   function navGoBack() {
@@ -1814,44 +1987,141 @@
     if (!card) { toast('未找到目标幻灯片'); return; }
     scrollAndFlash(card, 'start');
   }
-  async function jumpToPdfPage(pageNum) {
+  function resolvePdfOffsetPx(entry, opts) {
+    opts = opts || {};
+    if (typeof opts.offsetY === 'number' && isFinite(opts.offsetY)) {
+      return Math.max(0, opts.offsetY);
+    }
+    if (typeof opts.topPdfY === 'number' && isFinite(opts.topPdfY) && entry && entry.viewport && entry.el) {
+      try {
+        var pt = entry.viewport.convertToViewportPoint(0, opts.topPdfY);
+        var rawY = Array.isArray(pt) ? pt[1] : 0;
+        if (isFinite(rawY)) {
+          var clamped = Math.max(0, Math.min(Math.max(0, entry.viewport.height - 20), rawY - 36));
+          var rectH = entry.el.getBoundingClientRect().height || entry.viewport.height;
+          var ratio = entry.viewport.height ? (rectH / entry.viewport.height) : 1;
+          return clamped * ratio;
+        }
+      } catch (e) { /* fallback to page top */ }
+    }
+    return 0;
+  }
+  function computePdfTargetScrollTop(entry, offsetPx) {
+    var sc = $('#scroll');
+    if (!sc || !entry || !entry.el) return 0;
+    var scRect = sc.getBoundingClientRect();
+    var elRect = entry.el.getBoundingClientRect();
+    var pad = offsetPx > 0 ? 0 : 12;
+    var baseTop = sc.scrollTop + (elRect.top - scRect.top) - pad;
+    var extra = (typeof offsetPx === 'number' && isFinite(offsetPx)) ? Math.max(0, offsetPx) : 0;
+    var maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
+    return Math.max(0, Math.min(maxScroll, baseTop + extra));
+  }
+  async function jumpToPdfPage(pageNum, opts) {
+    opts = opts || {};
     if (!state.pdfDoc || !state.pdfPages.length) return;
+    var seq = ++state.pdfJumpSeq;
     var num = Math.max(1, Math.min(state.pdfPages.length, Number(pageNum) || 1));
     var entry = state.pdfPages[num - 1];
-    if (!entry) return;
-    entry.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    if (!entry.rendered) await renderPdfPage(entry);
-    flashTarget(entry.el);
+    var sc = $('#scroll');
+    if (!entry || !sc) return;
+
+    // 1. Direct instant positioning avoids smooth-scroll sweeping through unrendered intermediate pages
+    var curPos = getCurrentPdfPosition();
+    var useSmooth = !opts.instant && opts.smooth !== false && Math.abs(num - curPos.pdfPage) <= 1 && entry.rendered;
+    var initialOffset = resolvePdfOffsetPx(entry, opts);
+    var initialTarget = computePdfTargetScrollTop(entry, initialOffset);
+    if (useSmooth) {
+      sc.scrollTo({ top: initialTarget, behavior: 'smooth' });
+    } else {
+      sc.scrollTop = initialTarget;
+    }
+    updatePdfPageIndicator();
+
+    // 2. Ensure target page is fully rendered (and viewport exact) before final alignment
+    await renderPdfPage(entry);
+    if (seq !== state.pdfJumpSeq) return;
+
+    // 3. Re-align scrollTop against post-render DOM coordinates (with exact XYZ/FitH Y offset)
+    var finalOffset = resolvePdfOffsetPx(entry, opts);
+    var finalTarget = computePdfTargetScrollTop(entry, finalOffset);
+    if (!useSmooth || Math.abs(sc.scrollTop - finalTarget) > 4) {
+      sc.scrollTop = finalTarget;
+    }
+    updatePdfPageIndicator();
+
+    // 4. One-frame settle guard in case an adjacent page resized on the same paint tick
+    await new Promise(function (resolve) { requestAnimationFrame(resolve); });
+    if (seq !== state.pdfJumpSeq) return;
+    var settledTarget = computePdfTargetScrollTop(entry, resolvePdfOffsetPx(entry, opts));
+    if (Math.abs(sc.scrollTop - settledTarget) > 2) {
+      sc.scrollTop = settledTarget;
+    }
+    updatePdfPageIndicator();
+    if (opts.flash !== false) flashTarget(entry.el);
   }
-  async function jumpToSmartPdfToc(printedPage, titleText) {
+  function pdfPageMatchesHeading(tc, probe) {
+    if (!tc || !probe) return false;
+    var lines = groupPdfTextLines(tc.items || []);
+    var nonTocParts = [];
+    for (var i = 0; i < lines.length; i++) {
+      var t = (lines[i].text || '').trim();
+      if (!t) continue;
+      // Skip TOC dot-leader lines so multi-page TOCs never false-match themselves
+      if (/(?:[\.·…\-_\u2026]{2,}|\s{3,})\s*\d{1,4}\s*$/.test(t)) continue;
+      if (norm(t).indexOf(probe) >= 0) return true;
+      nonTocParts.push(t);
+    }
+    return norm(nonTocParts.join('')).indexOf(probe) >= 0;
+  }
+  async function jumpToSmartPdfToc(printedPage, titleText, sourcePageNum) {
     if (!state.pdfDoc) return;
     var cleanTitle = norm(titleText);
-    // 1. Prefer exact PDF outline match if available
+    var srcPage = Number(sourcePageNum) || 0;
+    // 1. Prefer exact PDF outline match if available (avoid matching the TOC page itself)
     if (cleanTitle && state.outline && state.outline.length) {
       for (var i = 0; i < state.outline.length; i++) {
         var ot = norm(state.outline[i].title || '');
         if (ot && (ot === cleanTitle || ot.indexOf(cleanTitle) >= 0 || cleanTitle.indexOf(ot) >= 0)) {
-          var pnum = await resolvePdfPage(state.outline[i].dest);
-          await jumpToPdfPage(pnum);
-          return;
+          var destInfo = await resolvePdfDest(state.outline[i].dest);
+          if (!srcPage || destInfo.pageNum !== srcPage) {
+            await jumpToPdfPage(destInfo.pageNum, { topPdfY: destInfo.topPdfY });
+            return;
+          }
         }
       }
     }
-    // 2. Account for front-matter offset (cover + TOC pages) by checking printedPage..printedPage+8
-    var targetPage = Math.max(1, Math.min(state.pdfDoc.numPages, Number(printedPage) || 1));
+    // 2. Account for front-matter offset (cover + multi-page TOC) while skipping the TOC page itself
+    var totalPages = state.pdfDoc.numPages;
+    var targetPage = Math.max(1, Math.min(totalPages, Number(printedPage) || 1));
     if (cleanTitle.length >= 3) {
       var probe = cleanTitle.slice(0, Math.min(cleanTitle.length, 16));
-      var maxScan = Math.min(state.pdfDoc.numPages, targetPage + 8);
-      for (var pn = targetPage; pn <= maxScan; pn++) {
+      var scanStart = (srcPage > 0 && targetPage <= srcPage) ? Math.min(totalPages, srcPage + 1) : targetPage;
+      var maxScan = Math.min(totalPages, Math.max(targetPage, scanStart) + 15);
+      for (var pn = scanStart; pn <= maxScan; pn++) {
+        if (pn === srcPage) continue;
         try {
           var pg = await state.pdfDoc.getPage(pn);
           var tc = await pg.getTextContent();
-          var joined = norm((tc.items || []).map(function (it) { return it.str || ''; }).join(''));
-          if (joined.indexOf(probe) >= 0) {
+          if (pdfPageMatchesHeading(tc, probe)) {
             await jumpToPdfPage(pn);
             return;
           }
         } catch (e) { /* continue */ }
+      }
+      // Fallback: check earlier pages before srcPage only if not found ahead
+      if (targetPage < scanStart) {
+        for (var pn2 = targetPage; pn2 < scanStart; pn2++) {
+          if (pn2 === srcPage) continue;
+          try {
+            var pg2 = await state.pdfDoc.getPage(pn2);
+            var tc2 = await pg2.getTextContent();
+            if (pdfPageMatchesHeading(tc2, probe)) {
+              await jumpToPdfPage(pn2);
+              return;
+            }
+          } catch (e) { /* continue */ }
+        }
       }
     }
     await jumpToPdfPage(targetPage);
@@ -2053,8 +2323,8 @@
 
     if (meta.kind === 'pdf-dest') {
       pushNavHistory();
-      var pnum = await resolvePdfPage(el._pdfDest != null ? el._pdfDest : meta.target);
-      await jumpToPdfPage(pnum);
+      var destInfo = await resolvePdfDest(el._pdfDest != null ? el._pdfDest : meta.target);
+      await jumpToPdfPage(destInfo.pageNum, { topPdfY: destInfo.topPdfY });
       return;
     }
 
@@ -2066,7 +2336,8 @@
 
     if (meta.kind === 'pdf-smart-toc') {
       pushNavHistory();
-      await jumpToSmartPdfToc(Number(meta.target), el.getAttribute('data-qd-title') || '');
+      var srcPage = Number(el.getAttribute('data-qd-source-page') || 0);
+      await jumpToSmartPdfToc(Number(meta.target), el.getAttribute('data-qd-title') || '', srcPage);
       return;
     }
 
@@ -2214,6 +2485,7 @@
             box.setAttribute('data-qd-source', 'smart');
             box.setAttribute('data-qd-target', String(pno));
             box.setAttribute('data-qd-title', title);
+            box.setAttribute('data-qd-source-page', String(pageNum));
             box.setAttribute('data-qd-label', '跳至「' + title.slice(0, 36) + '」（目录页码 ' + pno + '）');
             linkDiv.appendChild(box);
             return;
@@ -3017,9 +3289,12 @@
     var z = $('#tbZoom');
     if (z) z.textContent = Math.round(state.zoom * 100) + '%';
     if (state.pdfDoc && state.pdfContainer) {
-      var sc = $('#scroll').scrollTop;
-      renderPdfPages(state.pdfContainer, state.pdfDoc);
-      requestAnimationFrame(function () { $('#scroll').scrollTop = sc; });
+      var pos = getCurrentPdfPosition();
+      renderPdfPages(state.pdfContainer, state.pdfDoc).then(function () {
+        if (state.pdfDoc && state.pdfPages.length) {
+          jumpToPdfPage(pos.pdfPage, { offsetY: 0, instant: true, flash: false });
+        }
+      });
     }
   }
 
@@ -3299,15 +3574,7 @@
     $('#scroll').addEventListener('scroll', function () {
       hideQuote();
       hideLinkTip();
-      if (state.pdfPages.length) {
-        var top = $('#scroll').getBoundingClientRect().top;
-        var best = 1;
-        state.pdfPages.forEach(function (p) {
-          if (p.el.getBoundingClientRect().top - top <= 80) best = p.pageNum;
-        });
-        var pg = $('#tbPage');
-        if (pg) pg.textContent = best + '/' + state.pdfPages.length;
-      }
+      updatePdfPageIndicator();
     }, { passive: true });
 
     // drag & drop

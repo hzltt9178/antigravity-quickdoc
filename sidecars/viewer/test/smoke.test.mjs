@@ -555,6 +555,47 @@ async function run() {
       console.log(`   Word COM PDF generated cleanly (${pdfBuf.length} bytes)`);
     }
 
+    console.log('8. Testing PDF TOC jump drift prevention, outline drawer & smart TOC guards...');
+    const appJsPath = path.join(VIEWER_ROOT, 'public', 'app.js');
+    const appSrc = fs.readFileSync(appJsPath, 'utf8');
+    // Structural invariants for P0 + P1/P2 fixes
+    assert.ok(appSrc.includes("d.classList.remove('hidden')"), 'buildDrawer must remove hidden from #drawer when outline arrives asynchronously');
+    assert.ok(appSrc.includes('function flattenPdfOutline('), 'PDF outline must flatten nested items');
+    assert.ok(appSrc.includes('function applyPdfHolderSize('), 'PDF placeholders must anchor scrollTop when above-viewport pages resize');
+    assert.ok(appSrc.includes('function resolvePdfDest('), 'PDF destination resolver must preserve XYZ/FitH/FitR Y offset');
+    assert.ok(appSrc.includes("data-qd-source-page"), 'Smart PDF TOC boxes must record sourcePageNum');
+    assert.ok(appSrc.includes('state.pdfJumpSeq'), 'jumpToPdfPage must guard against concurrent jump races');
+    // Functional VM check for flattenPdfOutline & pdfPageMatchesHeading
+    const fnFlatten = appSrc.match(/function flattenPdfOutline\([\s\S]*?\n  \}/);
+    const fnGroup = appSrc.match(/function groupPdfTextLines\([\s\S]*?\n  \}/);
+    const fnMatches = appSrc.match(/function pdfPageMatchesHeading\([\s\S]*?\n  \}/);
+    assert.ok(fnFlatten && fnGroup && fnMatches, 'PDF helper functions must exist in app.js');
+    const pdfVm = vm.createContext({
+      window: {},
+      norm: (v) => String(v == null ? '' : v).replace(/\s+/g, ''),
+    });
+    vm.runInContext(`${fnFlatten[0]}\n${fnGroup[0]}\n${fnMatches[0]}`, pdfVm);
+    const flatOl = pdfVm.flattenPdfOutline([
+      { title: 'Ch1', dest: 'd1', items: [{ title: '1.1 Sub', dest: 'd11', items: [{ title: '1.1.1 Deep', dest: 'd111' }] }] },
+      { title: 'Ch2', dest: 'd2' },
+    ], 1);
+    assert.equal(flatOl.length, 4, 'flattenPdfOutline must include nested child bookmarks');
+    assert.deepEqual(Array.from(flatOl, (x) => x.level), [1, 2, 3, 1], 'flattenPdfOutline must assign hierarchical levels');
+    // Smart TOC page self-match filter: TOC dot-leader line must NOT match; body heading MUST match
+    const tocPageTc = {
+      items: [
+        { str: 'Section Alpha Introduction ...................... 1', transform: [1, 0, 0, 1, 60, 510], width: 400 },
+      ],
+    };
+    const bodyPageTc = {
+      items: [
+        { str: 'PAGE 3 OF 35', transform: [1, 0, 0, 1, 60, 750], width: 140 },
+        { str: 'Section Alpha Introduction', transform: [1, 0, 0, 1, 60, 700], width: 240 },
+      ],
+    };
+    assert.equal(pdfVm.pdfPageMatchesHeading(tocPageTc, 'SectionAlphaIntr'), false, 'Smart TOC matcher must ignore dot-leader TOC lines');
+    assert.equal(pdfVm.pdfPageMatchesHeading(bodyPageTc, 'SectionAlphaIntr'), true, 'Smart TOC matcher must match body heading lines');
+
     console.log('\nALL SMOKE TESTS PASSED!');
   } finally {
     child.kill();
