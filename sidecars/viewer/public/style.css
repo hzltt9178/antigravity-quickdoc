@@ -97,11 +97,15 @@ button{cursor:pointer}
 /* ---------- notice (only for conflicts / locks) ---------- */
 .notice{
   flex:0 0 32px;height:32px;display:flex;align-items:center;gap:8px;padding:0 12px;
-  background:rgba(224,160,32,.14);border-bottom:1px solid rgba(224,160,32,.35);
-  color:var(--fg);font-size:11px;z-index:55;
+  background:#fff8e6;border-bottom:1px solid #ecd086;
+  color:#4d3800;font-size:12px;z-index:55;
+}
+:root[data-qd-theme="dark"] .notice{
+  background:#332b18;border-bottom-color:#6b5626;color:#f6e3b4;
 }
 .notice span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.notice button{border:0;background:transparent;color:var(--accent);font-size:11px;padding:2px 6px;border-radius:4px}
+.notice button{border:0;background:transparent;color:#8a5a00;font-size:12px;font-weight:600;padding:2px 6px;border-radius:4px}
+:root[data-qd-theme="dark"] .notice button{color:#ffd57a}
 .notice button:hover{background:var(--hover)}
 
 /* ---------- stage ---------- */
