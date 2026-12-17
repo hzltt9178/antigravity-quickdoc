@@ -1,4 +1,36 @@
+# Dependencies
 node_modules/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+*.local.*
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*
+
+# Logs & caches
 *.log
+npm-debug.log*
+.cache/
+tmp/
+temp/
+
+# Release archives & build artifacts
+*.tar.gz
+*.tgz
+*.zip
+SHA256SUMS.txt
+
+# Local databases & test data
+*.db
+*.sqlite
+*.sqlite3
+
+# OS files
 .DS_Store
 Thumbs.db
+Desktop.ini
