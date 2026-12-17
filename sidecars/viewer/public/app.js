@@ -37,7 +37,7 @@
     zoom: 1, rotate: 0, bgIndex: 0,
     outline: [], pdfDoc: null, pdfPages: [], pdfContainer: null, pdfTask: null,
     pdfRenderSeq: 0, pdfJumpSeq: 0,
-    pdfRefs: null, pdfRefsPromise: null, docxRefs: new Map(),
+    pdfRefs: null, pdfRefsPromise: null, pdfTocOffsets: new Map(), docxRefs: new Map(),
     navBack: [], navForward: [], tipTarget: null,
     drawerOpen: false, watchTimer: 0, watchInFlight: false, watchSeq: 0,
     savedDiff: null, morphing: false, morphTimer: 0,
@@ -362,7 +362,7 @@
     if (pdfObserver) { try { pdfObserver.disconnect(); } catch (e) { /* ignore */ } pdfObserver = null; }
     state.pdfRenderSeq++; state.pdfJumpSeq++;
     state.outline = []; state.pdfDoc = null; state.pdfPages = []; state.pdfContainer = null; state.pdfTask = null;
-    state.pdfRefs = null; state.pdfRefsPromise = null; state.docxRefs = new Map();
+    state.pdfRefs = null; state.pdfRefsPromise = null; state.pdfTocOffsets = new Map(); state.docxRefs = new Map();
     state.mdPrefix = ''; state.mdBlocks = null; state.findTerm = ''; state.findMatches = [];
     $('#doc').className = 'doc';
     $('#doc').style.zoom = '1';
@@ -2067,6 +2067,60 @@
     updatePdfPageIndicator();
     if (opts.flash !== false) flashTarget(entry.el);
   }
+  function normalizeHeadingKey(s) {
+    return String(s || '').toLowerCase().replace(/[\s.,;:!?'"()\[\]【】（）《》「」『』\-–—_·…、。，；：！？]+/g, '');
+  }
+  function pdfTitleSimilarity(a, b) {
+    var ka = normalizeHeadingKey(a);
+    var kb = normalizeHeadingKey(b);
+    if (!ka || !kb) return 0;
+    if (ka === kb) return 1;
+    if (ka.length >= 3 && kb.indexOf(ka) >= 0) {
+      return 0.85 + 0.15 * (ka.length / kb.length);
+    }
+    if (kb.length >= 3 && ka.indexOf(kb) >= 0) {
+      return 0.85 + 0.15 * (kb.length / ka.length);
+    }
+    var minLen = Math.min(ka.length, kb.length);
+    var maxLen = Math.max(ka.length, kb.length);
+    var prefix = 0;
+    while (prefix < minLen && ka.charAt(prefix) === kb.charAt(prefix)) prefix++;
+    var prefixScore = maxLen ? (prefix / maxLen) : 0;
+    var dice = 0;
+    if (minLen >= 2) {
+      var bg = new Map();
+      for (var i = 0; i < ka.length - 1; i++) {
+        var g = ka.slice(i, i + 2);
+        bg.set(g, (bg.get(g) || 0) + 1);
+      }
+      var overlap = 0;
+      for (var j = 0; j < kb.length - 1; j++) {
+        var g2 = kb.slice(j, j + 2);
+        var c = bg.get(g2) || 0;
+        if (c > 0) { overlap++; bg.set(g2, c - 1); }
+      }
+      dice = (2 * overlap) / ((ka.length - 1) + (kb.length - 1));
+    }
+    return Math.max(prefixScore, dice);
+  }
+  function extractPdfPrintedPageNum(tc) {
+    if (!tc) return null;
+    var lines = groupPdfTextLines(tc.items || []);
+    if (!lines.length) return null;
+    var candidates = [];
+    // Prefer bottom footer lines, then top header line
+    for (var i = lines.length - 1; i >= Math.max(0, lines.length - 2); i--) candidates.push(lines[i].text);
+    if (lines.length > 2) candidates.push(lines[0].text);
+    for (var k = 0; k < candidates.length; k++) {
+      var t = String(candidates[k] || '').trim();
+      if (!t || t.length > 24) continue;
+      var m = t.match(/^(?:[-—–·]\s*)?(\d{1,4})(?:\s*[-—–·])?$/)
+        || t.match(/^第\s*(\d{1,4})\s*页$/)
+        || t.match(/^(?:Page|P\.?)\s*(\d{1,4})(?:\s*\/\s*\d+)?$/i);
+      if (m) return Number(m[1]);
+    }
+    return null;
+  }
   function pdfPageMatchesHeading(tc, probe) {
     if (!tc || !probe) return false;
     var lines = groupPdfTextLines(tc.items || []);
@@ -2081,57 +2135,164 @@
     }
     return norm(nonTocParts.join('')).indexOf(probe) >= 0;
   }
+  function scorePdfPageForToc(tc, titleText, printedPage, pageNum, inferredOffset) {
+    if (!tc) return -999;
+    var lines = groupPdfTextLines(tc.items || []);
+    var nonToc = [];
+    for (var i = 0; i < lines.length; i++) {
+      var t = (lines[i].text || '').trim();
+      if (!t) continue;
+      if (/(?:[\.·…\-_\u2026]{2,}|\s{3,})\s*\d{1,4}\s*$/.test(t)) continue;
+      nonToc.push(t);
+    }
+    var wantKey = normalizeHeadingKey(titleText);
+    var wantProbe = wantKey.slice(0, Math.min(wantKey.length, 16));
+    var headingScore = 0;
+    if (wantKey.length >= 2) {
+      for (var li = 0; li < nonToc.length; li++) {
+        var lineKey = normalizeHeadingKey(nonToc[li]);
+        if (!lineKey) continue;
+        var isHeadingPos = li < 5 || (li / Math.max(1, nonToc.length) < 0.35);
+        var isConcise = lineKey.length <= Math.max(wantKey.length * 1.8, 36);
+        var isHeadingLine = isHeadingPos && isConcise;
+        var exactHit = (lineKey === wantKey)
+          || (wantProbe.length >= 3 && lineKey.indexOf(wantProbe) >= 0)
+          || (lineKey.length >= 4 && wantKey.indexOf(lineKey) >= 0);
+        if (exactHit) {
+          headingScore = Math.max(headingScore, isHeadingLine ? 100 : 20);
+          continue;
+        }
+        if (isHeadingLine) {
+          var sim = pdfTitleSimilarity(wantKey, lineKey);
+          if (sim >= 0.65) {
+            headingScore = Math.max(headingScore, Math.round(75 * sim));
+          } else if (sim >= 0.40) {
+            headingScore = Math.max(headingScore, Math.round(35 * sim));
+          }
+        }
+      }
+      // Wrapped multi-line heading near top of page (join first 3 short lines)
+      if (headingScore < 60 && nonToc.length >= 2) {
+        var topJoined = normalizeHeadingKey(nonToc.slice(0, 3).join(''));
+        if (wantProbe.length >= 3 && topJoined.indexOf(wantProbe) >= 0) {
+          headingScore = Math.max(headingScore, 80);
+        }
+      }
+    }
+
+    var footerNum = extractPdfPrintedPageNum(tc);
+    var footerScore = 0;
+    if (footerNum != null && printedPage > 0) {
+      footerScore = footerNum === printedPage ? 45 : -25;
+    }
+
+    var offsetScore = 0;
+    if (inferredOffset != null && pageNum === printedPage + inferredOffset) {
+      offsetScore = 35;
+    }
+    return headingScore + footerScore + offsetScore;
+  }
+  function computeModeOffset(offsets) {
+    if (!offsets || !offsets.length) return null;
+    var counts = new Map();
+    var bestVal = null, bestCount = 0;
+    offsets.forEach(function (v) {
+      if (typeof v !== 'number' || !isFinite(v)) return;
+      var c = (counts.get(v) || 0) + 1;
+      counts.set(v, c);
+      if (c > bestCount) { bestCount = c; bestVal = v; }
+    });
+    return bestVal;
+  }
   async function jumpToSmartPdfToc(printedPage, titleText, sourcePageNum) {
     if (!state.pdfDoc) return;
     var cleanTitle = norm(titleText);
     var srcPage = Number(sourcePageNum) || 0;
-    // 1. Prefer exact PDF outline match if available (avoid matching the TOC page itself)
-    if (cleanTitle && state.outline && state.outline.length) {
-      for (var i = 0; i < state.outline.length; i++) {
-        var ot = norm(state.outline[i].title || '');
-        if (ot && (ot === cleanTitle || ot.indexOf(cleanTitle) >= 0 || cleanTitle.indexOf(ot) >= 0)) {
-          var destInfo = await resolvePdfDest(state.outline[i].dest);
-          if (!srcPage || destInfo.pageNum !== srcPage) {
-            await jumpToPdfPage(destInfo.pageNum, { topPdfY: destInfo.topPdfY });
-            return;
-          }
-        }
-      }
-    }
-    // 2. Account for front-matter offset (cover + multi-page TOC) while skipping the TOC page itself
     var totalPages = state.pdfDoc.numPages;
-    var targetPage = Math.max(1, Math.min(totalPages, Number(printedPage) || 1));
-    if (cleanTitle.length >= 3) {
-      var probe = cleanTitle.slice(0, Math.min(cleanTitle.length, 16));
-      var scanStart = (srcPage > 0 && targetPage <= srcPage) ? Math.min(totalPages, srcPage + 1) : targetPage;
-      var maxScan = Math.min(totalPages, Math.max(targetPage, scanStart) + 15);
-      for (var pn = scanStart; pn <= maxScan; pn++) {
-        if (pn === srcPage) continue;
-        try {
-          var pg = await state.pdfDoc.getPage(pn);
-          var tc = await pg.getTextContent();
-          if (pdfPageMatchesHeading(tc, probe)) {
-            await jumpToPdfPage(pn);
-            return;
-          }
-        } catch (e) { /* continue */ }
+    var printed = Number(printedPage) || 1;
+    var targetPage = Math.max(1, Math.min(totalPages, printed));
+
+    // 1. Prefer PDF outline match if available (exact or high similarity, skip TOC page itself)
+    if (cleanTitle && state.outline && state.outline.length) {
+      var bestOl = null, bestOlSim = 0;
+      for (var i = 0; i < state.outline.length; i++) {
+        var sim = pdfTitleSimilarity(cleanTitle, state.outline[i].title || '');
+        if (sim >= 0.72 && sim > bestOlSim) {
+          bestOlSim = sim;
+          bestOl = state.outline[i];
+        }
       }
-      // Fallback: check earlier pages before srcPage only if not found ahead
-      if (targetPage < scanStart) {
-        for (var pn2 = targetPage; pn2 < scanStart; pn2++) {
-          if (pn2 === srcPage) continue;
-          try {
-            var pg2 = await state.pdfDoc.getPage(pn2);
-            var tc2 = await pg2.getTextContent();
-            if (pdfPageMatchesHeading(tc2, probe)) {
-              await jumpToPdfPage(pn2);
-              return;
-            }
-          } catch (e) { /* continue */ }
+      if (bestOl) {
+        var destInfo = await resolvePdfDest(bestOl.dest);
+        if (!srcPage || destInfo.pageNum !== srcPage) {
+          await jumpToPdfPage(destInfo.pageNum, { topPdfY: destInfo.topPdfY });
+          return;
         }
       }
     }
-    await jumpToPdfPage(targetPage);
+
+    // 2. Score candidate pages combining: heading match (exact + fuzzy), footer printed page, & sibling TOC offset
+    var inferredOffset = (srcPage && state.pdfTocOffsets && state.pdfTocOffsets.has(srcPage))
+      ? state.pdfTocOffsets.get(srcPage) : null;
+    var predictedPage = inferredOffset != null
+      ? Math.max(1, Math.min(totalPages, printed + inferredOffset))
+      : null;
+
+    var candSet = new Set();
+    var candidates = [];
+    function addCand(pn) {
+      if (pn < 1 || pn > totalPages || pn === srcPage || candSet.has(pn)) return;
+      candSet.add(pn);
+      candidates.push(pn);
+    }
+    if (predictedPage != null) {
+      addCand(predictedPage);
+      addCand(predictedPage + 1);
+      addCand(predictedPage - 1);
+    }
+    var scanStart = (srcPage > 0 && targetPage <= srcPage) ? Math.min(totalPages, srcPage + 1) : targetPage;
+    var maxScan = Math.min(totalPages, Math.max(targetPage, scanStart) + 15);
+    for (var pn = scanStart; pn <= maxScan; pn++) addCand(pn);
+    if (targetPage < scanStart) {
+      for (var pn2 = targetPage; pn2 < scanStart; pn2++) addCand(pn2);
+    }
+
+    var bestPage = null;
+    var bestScore = -Infinity;
+    for (var ci = 0; ci < candidates.length; ci++) {
+      var candPn = candidates[ci];
+      try {
+        var pg = await state.pdfDoc.getPage(candPn);
+        var tc = await pg.getTextContent();
+        var sc = scorePdfPageForToc(tc, titleText, printed, candPn, inferredOffset);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestPage = candPn;
+        }
+        // Fast exit on unambiguous exact heading + footer match
+        if (sc >= 140) break;
+      } catch (e) { /* continue */ }
+    }
+
+    if (bestPage != null && bestScore > 0) {
+      await jumpToPdfPage(bestPage);
+      return;
+    }
+    await jumpToPdfPage(predictedPage != null ? predictedPage : targetPage);
+  }
+  function collectPdfRefsFromLines(lines, pn, map) {
+    var added = 0;
+    for (var li = 0; li < lines.length; li++) {
+      var txt = (lines[li].text || '').trim();
+      var m = txt.match(/^[\[\【](\d{1,3})[\]\】]\s*(.+)/);
+      if (m && m[2].trim().length >= 6 && !map.has(m[1])) {
+        var next = (lines[li + 1] && !/^[\[\【]\d+[\]\】]/.test((lines[li + 1].text || '').trim()))
+          ? (' ' + (lines[li + 1].text || '').trim()) : '';
+        map.set(m[1], { pageNum: pn, text: (txt + next).slice(0, 180) });
+        added++;
+      }
+    }
+    return added;
   }
   async function ensurePdfRefsIndex() {
     if (state.pdfRefs) return state.pdfRefs;
@@ -2140,21 +2301,48 @@
       var map = new Map();
       if (!state.pdfDoc) return map;
       var total = state.pdfDoc.numPages;
-      var startPage = Math.max(1, total - Math.min(12, total) + 1);
-      for (var pn = startPage; pn <= total; pn++) {
+      // Fast path: scan last 12 pages first (most papers put References at the end)
+      var tailStart = Math.max(1, total - Math.min(12, total) + 1);
+      for (var pn = tailStart; pn <= total; pn++) {
         try {
           var pg = await state.pdfDoc.getPage(pn);
           var tc = await pg.getTextContent();
-          var lines = groupPdfTextLines(tc.items || []);
-          for (var li = 0; li < lines.length; li++) {
-            var txt = lines[li].text.trim();
-            var m = txt.match(/^[\[\【](\d{1,3})[\]\】]\s*(.+)/);
-            if (m && !map.has(m[1])) {
-              var next = (lines[li + 1] && !/^[\[\【]\d+[\]\】]/.test(lines[li + 1].text.trim())) ? (' ' + lines[li + 1].text.trim()) : '';
-              map.set(m[1], { pageNum: pn, text: (txt + next).slice(0, 180) });
-            }
-          }
+          collectPdfRefsFromLines(groupPdfTextLines(tc.items || []), pn, map);
         } catch (e) { /* ignore */ }
+      }
+      // Extended path: if references sit before long appendices (>12 pages from end), scan earlier pages
+      if (map.size === 0 && tailStart > 1) {
+        var minScan = Math.max(1, Math.floor(total * 0.2));
+        var refHeaderPage = 0;
+        for (var p2 = tailStart - 1; p2 >= minScan; p2--) {
+          try {
+            var pg2 = await state.pdfDoc.getPage(p2);
+            var tc2 = await pg2.getTextContent();
+            var lines2 = groupPdfTextLines(tc2.items || []);
+            var hasRefHeading = lines2.some(function (ln) {
+              return /^(参考文献|引用文献|References|Bibliography)\s*[:：]?\s*$/i.test((ln.text || '').trim());
+            });
+            var added = collectPdfRefsFromLines(lines2, p2, map);
+            if (hasRefHeading) {
+              refHeaderPage = p2;
+              break;
+            }
+            if (added > 0 && p2 > minScan) {
+              // Keep stepping back a couple pages in case the reference list spans multiple pages
+              continue;
+            }
+          } catch (e) { /* ignore */ }
+        }
+        // If we found the References header page, also sweep forward 1-3 pages to capture continuation pages
+        if (refHeaderPage > 0) {
+          for (var pf = refHeaderPage + 1; pf < Math.min(tailStart, refHeaderPage + 5); pf++) {
+            try {
+              var pgf = await state.pdfDoc.getPage(pf);
+              var tcf = await pgf.getTextContent();
+              if (collectPdfRefsFromLines(groupPdfTextLines(tcf.items || []), pf, map) === 0) break;
+            } catch (e) { /* ignore */ }
+          }
+        }
       }
       state.pdfRefs = map;
       return map;
@@ -2424,8 +2612,14 @@
     });
     return lines;
   }
+  function strVisualWeight(s) {
+    var w = 0;
+    for (var i = 0; i < s.length; i++) w += s.charCodeAt(i) > 255 ? 2 : 1;
+    return w;
+  }
   async function renderPdfLinks(linkDiv, page, tc, viewport, pageNum) {
     if (!linkDiv || !page) return;
+    var renderSeq = state.pdfRenderSeq;
     var nativeRects = [];
     // 1. Native PDF Link annotations
     try {
@@ -2446,11 +2640,13 @@
         box.style.height = height + 'px';
         box.setAttribute('data-qd-source', 'native');
         var url = a.url || a.unsafeUrl || '';
+        var destRef = null;
         if (url && isExternalUrl(url)) {
           box.setAttribute('data-qd-jump', 'url');
           box.setAttribute('data-qd-target', url);
           box.setAttribute('data-qd-label', url);
         } else if (a.dest) {
+          destRef = a.dest;
           box.setAttribute('data-qd-jump', 'pdf-dest');
           box._pdfDest = a.dest;
           box.setAttribute('data-qd-target', typeof a.dest === 'string' ? a.dest : '');
@@ -2461,7 +2657,7 @@
         } else {
           return;
         }
-        nativeRects.push({ left: left, top: top, width: width, height: height });
+        nativeRects.push({ left: left, top: top, width: width, height: height, dest: destRef });
         linkDiv.appendChild(box);
       });
     } catch (e) { /* ignore annotation errors */ }
@@ -2470,58 +2666,102 @@
     try {
       var lines = groupPdfTextLines(tc && tc.items, viewport);
       var totalPages = state.pdfDoc ? state.pdfDoc.numPages : 1;
+      var siblingTocProbes = [];
+      var pendingCitations = [];
       lines.forEach(function (ln) {
         var text = ln.text.trim();
         if (!text) return;
         var lineRect = { left: ln.left, top: ln.top, width: ln.width, height: ln.height };
-        var covered = nativeRects.some(function (nr) { return rectsOverlap(lineRect, nr); });
+        var coveredBy = nativeRects.filter(function (nr) { return rectsOverlap(lineRect, nr); })[0] || null;
+        var covered = !!coveredBy;
 
         // Smart TOC line: "管理学院本科生毕业论文工作管理规定........1"
-        var tocMatch = !covered && text.match(/^(.{2,80}?)\s*(?:[\.·…\-_\u2026]{2,}|\s{3,})\s*(\d{1,4})\s*$/);
+        var tocMatch = text.match(/^(.{2,80}?)\s*(?:[\.·…\-_\u2026]{2,}|\s{3,})\s*(\d{1,4})\s*$/);
         if (tocMatch) {
           var title = tocMatch[1].replace(/[\.·…\-_\u2026\s]+$/, '').trim();
           var pno = Number(tocMatch[2]);
           if (title.length >= 2 && pno >= 1 && pno <= totalPages + 10) {
-            var box = document.createElement('div');
-            box.className = 'pdf-link-box qd-jump qd-jump-smart';
-            box.style.left = Math.max(0, ln.left - 2) + 'px';
-            box.style.top = Math.max(0, ln.top - 1) + 'px';
-            box.style.width = (ln.width + 4) + 'px';
-            box.style.height = (ln.height + 3) + 'px';
-            box.setAttribute('data-qd-jump', 'pdf-smart-toc');
-            box.setAttribute('data-qd-source', 'smart');
-            box.setAttribute('data-qd-target', String(pno));
-            box.setAttribute('data-qd-title', title);
-            box.setAttribute('data-qd-source-page', String(pageNum));
-            box.setAttribute('data-qd-label', '跳至「' + title.slice(0, 36) + '」（目录页码 ' + pno + '）');
-            linkDiv.appendChild(box);
-            return;
+            if (covered && coveredBy.dest) {
+              // Record sibling native TOC link so smart TOC lines on the same page inherit exact front-matter offset
+              siblingTocProbes.push({ printed: pno, dest: coveredBy.dest });
+              return;
+            }
+            if (!covered) {
+              var box = document.createElement('div');
+              box.className = 'pdf-link-box qd-jump qd-jump-smart';
+              box.style.left = Math.max(0, ln.left - 2) + 'px';
+              box.style.top = Math.max(0, ln.top - 1) + 'px';
+              box.style.width = (ln.width + 4) + 'px';
+              box.style.height = (ln.height + 3) + 'px';
+              box.setAttribute('data-qd-jump', 'pdf-smart-toc');
+              box.setAttribute('data-qd-source', 'smart');
+              box.setAttribute('data-qd-target', String(pno));
+              box.setAttribute('data-qd-title', title);
+              box.setAttribute('data-qd-source-page', String(pageNum));
+              box.setAttribute('data-qd-label', '跳至「' + title.slice(0, 36) + '」（目录页码 ' + pno + '）');
+              linkDiv.appendChild(box);
+              return;
+            }
           }
         }
 
-        // Smart [1] citation box on non-reference lines
+        // Smart [1] / [1][2] citation boxes on non-reference lines (exact per-citation slices)
         if (!covered && !/^[\[\【]\d{1,3}[\]\】]/.test(text)) {
+          var citeRe = /[\[\【](\d{1,3})(?:\s*[,，\-–—]\s*\d{1,3})*[\]\】]/g;
           ln.items.forEach(function (it) {
-            var cm = it.str.match(/[\[\【](\d{1,3})(?:[,，\-–—]\d{1,3})*[\]\】]/);
-            if (!cm) return;
-            var itRect = { left: it.left, top: it.top, width: Math.max(12, it.width), height: Math.max(10, it.height) };
-            if (nativeRects.some(function (nr) { return rectsOverlap(itRect, nr); })) return;
-            var cbox = document.createElement('div');
-            cbox.className = 'pdf-link-box qd-jump qd-jump-smart';
-            cbox.style.left = itRect.left + 'px';
-            cbox.style.top = itRect.top + 'px';
-            cbox.style.width = itRect.width + 'px';
-            cbox.style.height = itRect.height + 'px';
-            cbox.setAttribute('data-qd-jump', 'pdf-ref');
-            cbox.setAttribute('data-qd-source', 'smart');
-            cbox.setAttribute('data-qd-target', cm[1]);
-            cbox.setAttribute('data-qd-label', '跳至参考文献 [' + cm[1] + ']');
-            linkDiv.appendChild(cbox);
+            if (!it.str || !/[\[\【]\d/.test(it.str)) return;
+            var totalWeight = Math.max(1, strVisualWeight(it.str));
+            citeRe.lastIndex = 0;
+            var cm;
+            while ((cm = citeRe.exec(it.str))) {
+              var beforeW = strVisualWeight(it.str.slice(0, cm.index));
+              var matchW = strVisualWeight(cm[0]);
+              var leftPx = it.left + (it.width * beforeW / totalWeight);
+              var widthPx = Math.max(12, it.width * matchW / totalWeight);
+              var itRect = { left: leftPx, top: it.top, width: widthPx, height: Math.max(10, it.height) };
+              if (nativeRects.some(function (nr) { return rectsOverlap(itRect, nr); })) continue;
+              pendingCitations.push({ rect: itRect, refNo: cm[1] });
+            }
           });
         }
       });
+
+      // Resolve sibling native TOC offsets for this page
+      if (siblingTocProbes.length) {
+        var resolvedOffsets = await Promise.all(siblingTocProbes.map(function (sp) {
+          return resolvePdfPage(sp.dest).then(function (phys) { return phys - sp.printed; }).catch(function () { return null; });
+        }));
+        if (renderSeq === state.pdfRenderSeq) {
+          var modeOff = computeModeOffset(resolvedOffsets);
+          if (modeOff != null && state.pdfTocOffsets) {
+            state.pdfTocOffsets.set(pageNum, modeOff);
+          }
+        }
+      }
+
+      // Only render smart citation boxes when the target reference actually exists in the document
+      if (pendingCitations.length) {
+        var refs = await ensurePdfRefsIndex();
+        if (renderSeq === state.pdfRenderSeq && refs && refs.size) {
+          pendingCitations.forEach(function (item) {
+            var hit = refs.get(String(item.refNo));
+            if (!hit || hit.pageNum === pageNum) return;
+            var cbox = document.createElement('div');
+            cbox.className = 'pdf-link-box qd-jump qd-jump-smart';
+            cbox.style.left = item.rect.left + 'px';
+            cbox.style.top = item.rect.top + 'px';
+            cbox.style.width = item.rect.width + 'px';
+            cbox.style.height = item.rect.height + 'px';
+            cbox.setAttribute('data-qd-jump', 'pdf-ref');
+            cbox.setAttribute('data-qd-source', 'smart');
+            cbox.setAttribute('data-qd-target', item.refNo);
+            cbox.setAttribute('data-qd-label', '跳至第 ' + hit.pageNum + ' 页 · 参考文献 [' + item.refNo + ']');
+            cbox.setAttribute('data-qd-preview', hit.text);
+            linkDiv.appendChild(cbox);
+          });
+        }
+      }
     } catch (e) { /* ignore smart pdf fallback errors */ }
-    void pageNum;
   }
 
   // ---- Shared DOM enhancers: bare URLs & academic [1] citations ----

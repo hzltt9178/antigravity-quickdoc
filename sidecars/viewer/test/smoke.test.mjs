@@ -595,6 +595,49 @@ async function run() {
     };
     assert.equal(pdfVm.pdfPageMatchesHeading(tocPageTc, 'SectionAlphaIntr'), false, 'Smart TOC matcher must ignore dot-leader TOC lines');
     assert.equal(pdfVm.pdfPageMatchesHeading(bodyPageTc, 'SectionAlphaIntr'), true, 'Smart TOC matcher must match body heading lines');
+    // Smart TOC scoring: fuzzy title + printed footer + sibling offset must beat wrong page & body mention
+    const fnNormKey = appSrc.match(/function normalizeHeadingKey\([\s\S]*?\n  \}/);
+    const fnSim = appSrc.match(/function pdfTitleSimilarity\([\s\S]*?\n  \}/);
+    const fnFooter = appSrc.match(/function extractPdfPrintedPageNum\([\s\S]*?\n  \}/);
+    const fnScore = appSrc.match(/function scorePdfPageForToc\([\s\S]*?\n  \}/);
+    const fnWeight = appSrc.match(/function strVisualWeight\([\s\S]*?\n  \}/);
+    assert.ok(fnNormKey && fnSim && fnFooter && fnScore && fnWeight, 'Smart TOC scoring helpers must exist in app.js');
+    vm.runInContext(`${fnNormKey[0]}\n${fnSim[0]}\n${fnFooter[0]}\n${fnScore[0]}\n${fnWeight[0]}`, pdfVm);
+    assert.ok(pdfVm.pdfTitleSimilarity('质量检测标准汇报', '质量检测标准汇总') > 0.7, '1-word fuzzy heading similarity must be high');
+    const wrongPageTc = {
+      items: [
+        { str: '进度安排', transform: [1, 0, 0, 1, 60, 720], width: 120 },
+        { str: '4', transform: [1, 0, 0, 1, 290, 48], width: 10 },
+      ],
+    };
+    const rightFuzzyTc = {
+      items: [
+        { str: '质量检测标准汇总', transform: [1, 0, 0, 1, 60, 720], width: 180 },
+        { str: '6', transform: [1, 0, 0, 1, 290, 48], width: 10 },
+      ],
+    };
+    const scoreWrong = pdfVm.scorePdfPageForToc(wrongPageTc, '质量检测标准汇报', 6, 6, 2);
+    const scoreRight = pdfVm.scorePdfPageForToc(rightFuzzyTc, '质量检测标准汇报', 6, 8, 2);
+    assert.ok(scoreRight > scoreWrong && scoreRight > 80, `Fuzzy heading + footer + offset page (${scoreRight}) must beat wrong page (${scoreWrong})`);
+    // Body mention page vs true heading page
+    const bodyMentionTc = {
+      items: [
+        { str: '附录说明', transform: [1, 0, 0, 1, 60, 720], width: 120 },
+        { str: '提交前请务必仔细核对最终检查清单相关条目，并按时提交给指导教师审核。', transform: [1, 0, 0, 1, 60, 620], width: 420 },
+        { str: '9', transform: [1, 0, 0, 1, 290, 48], width: 10 },
+      ],
+    };
+    const realHeadingTc = {
+      items: [
+        { str: '最终检查清单', transform: [1, 0, 0, 1, 60, 720], width: 140 },
+        { str: '11', transform: [1, 0, 0, 1, 290, 48], width: 14 },
+      ],
+    };
+    assert.ok(
+      pdfVm.scorePdfPageForToc(realHeadingTc, '最终检查清单', 11, 13, 2) > pdfVm.scorePdfPageForToc(bodyMentionTc, '最终检查清单', 11, 11, 2),
+      'True heading page must outscore body-mention page',
+    );
+    assert.equal(pdfVm.strVisualWeight('ab中文'), 6, 'Visual weight must count CJK chars as 2 and ASCII as 1');
 
     console.log('9. Testing /api/file/open-drop (browser drag-and-drop without File.path)...');
     const dropOk = await fetch(baseUrl + '/api/file/open-drop?name=' + encodeURIComponent('拖入测试文档.md'), {
