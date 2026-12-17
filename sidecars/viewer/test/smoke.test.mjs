@@ -596,6 +596,32 @@ async function run() {
     assert.equal(pdfVm.pdfPageMatchesHeading(tocPageTc, 'SectionAlphaIntr'), false, 'Smart TOC matcher must ignore dot-leader TOC lines');
     assert.equal(pdfVm.pdfPageMatchesHeading(bodyPageTc, 'SectionAlphaIntr'), true, 'Smart TOC matcher must match body heading lines');
 
+    console.log('9. Testing /api/file/open-drop (browser drag-and-drop without File.path)...');
+    const dropOk = await fetch(baseUrl + '/api/file/open-drop?name=' + encodeURIComponent('拖入测试文档.md'), {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from('# 拖入测试\n\n内容正常打开。\n', 'utf8'),
+    });
+    assert.equal(dropOk.status, 200, 'Valid dropped .md must succeed');
+    const dropBody = await dropOk.json();
+    assert.equal(dropBody.ok, true);
+    assert.equal(dropBody.temporary, true);
+    assert.ok(dropBody.path && fs.existsSync(dropBody.path), 'Dropped file must be saved to temp path');
+    const dropOpen = await (await fetch(baseUrl + '/api/file/open?path=' + encodeURIComponent(dropBody.path), { headers: authHeaders })).json();
+    assert.equal(dropOpen.ok, true);
+    assert.equal(dropOpen.parse.kind, 'markdown');
+    assert.ok(dropOpen.parse.content.includes('内容正常打开'));
+    fs.rmSync(path.dirname(dropBody.path), { recursive: true, force: true });
+    // Security: blocked executable extension must be rejected on open-drop
+    const dropExe = await fetch(baseUrl + '/api/file/open-drop?name=evil.exe', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from('MZ', 'ascii'),
+    });
+    assert.equal(dropExe.status, 400, 'Dropped .exe must be blocked');
+    const dropExeBody = await dropExe.json();
+    assert.equal(dropExeBody.code, 'BLOCKED_EXTENSION');
+
     console.log('\nALL SMOKE TESTS PASSED!');
   } finally {
     child.kill();

@@ -20,6 +20,7 @@ const TOKEN = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
 const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR
   || path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'antigravity-quickdoc');
 const RECENT_FILE = path.join(DATA_DIR, 'recent.json');
+const DROP_DIR = path.join(os.tmpdir(), 'quickdoc-drops');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -159,6 +160,59 @@ function safeAssetName(raw) {
   if (!name || name === '.' || name === '..') return null;
   if (name !== path.basename(name) || name.includes('\\')) return null;
   return name;
+}
+
+function readBinaryBody(req, limit = 128 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    req.on('data', (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > limit) {
+        settled = true;
+        const err = new Error('拖入文件超过 128 MB 限制');
+        err.code = 'PAYLOAD_TOO_LARGE';
+        reject(err);
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function sanitizeDropFileName(raw) {
+  const base = path.basename(String(raw || '').trim()).replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').trim();
+  if (!base || base === '.' || base === '..') return '';
+  return base.slice(0, 180);
+}
+
+function pruneOldDrops(maxAgeMs = 24 * 60 * 60 * 1000) {
+  try {
+    if (!fs.existsSync(DROP_DIR)) return;
+    const now = Date.now();
+    for (const entry of fs.readdirSync(DROP_DIR)) {
+      const full = path.join(DROP_DIR, entry);
+      try {
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs > maxAgeMs) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch { /* best effort */ }
+    }
+  } catch { /* best effort */ }
 }
 
 function readBody(req, limit = 200 * 1024 * 1024) {
@@ -1155,6 +1209,48 @@ async function handleApi(req, res, url) {
       sameFile: targetInfo.path.toLowerCase() === baseInfo.path.toLowerCase(),
       inQuickDoc: true,
       exists: Boolean(st),
+    });
+    return;
+  }
+
+  // ---------- POST /api/file/open-drop ----------
+  if (route === '/api/file/open-drop' && req.method === 'POST') {
+    const safeName = sanitizeDropFileName(url.searchParams.get('name') || '');
+    if (!safeName) {
+      fail(res, 400, 'BAD_REQUEST', '文件名无效');
+      return;
+    }
+    const probePath = path.join(DROP_DIR, safeName);
+    const info = validatePath(probePath);
+    if (!info.ok) {
+      fail(res, 400, info.code, info.error);
+      return;
+    }
+    let buf;
+    try {
+      buf = await readBinaryBody(req);
+    } catch (error) {
+      const status = error && error.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
+      fail(res, status, (error && error.code) || 'BAD_REQUEST', String(error && error.message ? error.message : error));
+      return;
+    }
+    pruneOldDrops();
+    const slotDir = path.join(DROP_DIR, crypto.randomBytes(6).toString('hex'));
+    fs.mkdirSync(slotDir, { recursive: true });
+    const savedPath = path.join(slotDir, safeName);
+    fs.writeFileSync(savedPath, buf);
+    const verified = validatePath(savedPath);
+    if (!verified.ok) {
+      try { fs.rmSync(slotDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      fail(res, 400, verified.code, verified.error);
+      return;
+    }
+    ok(res, {
+      path: verified.path,
+      name: verified.name,
+      kind: verified.kind,
+      editable: editableFor(verified.kind, verified.ext),
+      temporary: true,
     });
     return;
   }

@@ -437,6 +437,13 @@
       renderSheetBar();
       buildDrawer();
       startFileWatch();
+      if (opts.temporary) {
+        if (isEditable()) {
+          showNotice('当前为拖入的临时副本（浏览器未提供原文件路径），如需回写原文件请粘贴完整路径打开');
+        } else {
+          toast('已打开 ' + (meta.name || ''));
+        }
+      }
       if (opts.anchor) {
         requestAnimationFrame(function () { jumpToAnchorInCurrentDoc(opts.anchor, false); });
       } else if (opts.pdfPage && state.pdfDoc) {
@@ -3579,22 +3586,83 @@
 
     // drag & drop
     var dz = 0;
+    function hasDragFiles(e) {
+      var dt = e && e.dataTransfer;
+      if (!dt) return false;
+      if (dt.files && dt.files.length) return true;
+      if (dt.types && Array.prototype.indexOf.call(dt.types, 'Files') >= 0) return true;
+      return false;
+    }
+    function extractDroppedPath(e, file) {
+      if (file && typeof file.path === 'string' && file.path.trim()) return file.path.trim();
+      try {
+        var s = window.sidecar;
+        if (file && s && typeof s.getPathForFile === 'function') {
+          var p = s.getPathForFile(file);
+          if (typeof p === 'string' && p.trim()) return p.trim();
+        }
+      } catch (err) { /* ignore */ }
+      var dt = e && e.dataTransfer;
+      if (dt && typeof dt.getData === 'function') {
+        var uriList = (dt.getData('text/uri-list') || '').split(/\r?\n/).filter(function (l) {
+          return l && l.charAt(0) !== '#';
+        })[0] || '';
+        if (/^file:\/\//i.test(uriList.trim())) return uriList.trim();
+        var plain = (dt.getData('text/plain') || '').trim().replace(/^"|"$/g, '');
+        if (plain && plain.indexOf('\n') < 0 && /^([A-Za-z]:[\\/]|\\\\|\/|file:\/\/)/i.test(plain)) {
+          return plain;
+        }
+      }
+      return '';
+    }
+    async function openDroppedFile(file) {
+      if (!file) return;
+      var name = file.name || 'dropped-file';
+      toast('正在打开 ' + name + '…');
+      try {
+        var r = await fetch(withToken('/api/file/open-drop?name=' + encodeURIComponent(name)), {
+          method: 'POST',
+          headers: headers({ 'Content-Type': 'application/octet-stream' }),
+          body: file
+        });
+        var body = {};
+        try { body = await r.json(); } catch (e2) { /* ignore */ }
+        if (!r.ok || !body.path) {
+          toast('打开失败：' + (body.error || ('HTTP ' + r.status)));
+          return;
+        }
+        await openFile(body.path, { temporary: true });
+      } catch (err) {
+        toast('打开失败：' + ((err && err.message) || '未知错误'));
+      }
+    }
     window.addEventListener('dragenter', function (e) {
+      if (!hasDragFiles(e)) return;
       e.preventDefault(); dz++;
       $('#dropOverlay').classList.remove('hidden');
     });
-    window.addEventListener('dragover', function (e) { e.preventDefault(); });
+    window.addEventListener('dragover', function (e) {
+      if (!hasDragFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    });
     window.addEventListener('dragleave', function (e) {
+      if (!dz) return;
       e.preventDefault(); dz = Math.max(0, dz - 1);
       if (!dz) $('#dropOverlay').classList.add('hidden');
     });
     window.addEventListener('drop', function (e) {
+      var hasFiles = hasDragFiles(e);
+      if (!hasFiles && !dz) return;
       e.preventDefault(); dz = 0;
       $('#dropOverlay').classList.add('hidden');
       var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (!f) return;
-      if (f.path) openFile(f.path);
-      else { $('#pathInput').value = f.name; $('#pathInput').focus(); toast('请补全完整路径后打开'); }
+      var nativePath = extractDroppedPath(e, f);
+      if (nativePath) {
+        openFile(nativePath);
+      } else if (f) {
+        openDroppedFile(f);
+      }
     });
   }
   function doPathOpen() {
