@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuickDoc 开发期修复查验台</title>
+<style>
+  :root{
+    --bg:#eef2f7; --panel:#ffffff; --ink:#0f172a; --muted:#475569; --line:#cbd5e1;
+    --accent:#1d4ed8; --accent-soft:#dbeafe;
+    --pass:#047857; --pass-bg:#ecfdf5; --fail:#b91c1c; --fail-bg:#fef2f2;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    background:var(--bg);color:var(--ink);display:flex;flex-direction:column;overflow:hidden;
+    font-size:13px;line-height:1.5;-webkit-font-smoothing:antialiased;
+  }
+  button{font-family:inherit}
+  /* ---------- 顶部状态栏 ---------- */
+  .topbar{
+    flex:0 0 auto;display:flex;align-items:center;gap:12px;padding:9px 14px;
+    background:linear-gradient(90deg,#0f172a 0%,#1e293b 100%);color:#f8fafc;
+    border-bottom:1px solid #0b1220;flex-wrap:wrap;
+  }
+  .brand{display:flex;align-items:center;gap:9px;margin-right:auto;min-width:0}
+  .logo{
+    width:28px;height:28px;border-radius:7px;flex:0 0 auto;display:grid;place-items:center;
+    background:linear-gradient(135deg,#3b82f6,#8b5cf6);font-weight:800;font-size:11.5px;color:#fff;
+    box-shadow:0 2px 6px rgba(59,130,246,.4);
+  }
+  .brand h1{margin:0;font-size:15px;font-weight:700;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dev-pill{
+    font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:99px;
+    background:rgba(250,204,21,.16);border:1px solid rgba(250,204,21,.45);color:#fde68a;white-space:nowrap;
+  }
+  .progress-box{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+  .progress-badge{
+    font-size:12.5px;font-weight:800;padding:4px 11px;border-radius:999px;white-space:nowrap;
+    background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.24);color:#f8fafc;
+    font-variant-numeric:tabular-nums;
+  }
+  .progress-track{width:84px;height:6px;border-radius:99px;background:rgba(255,255,255,.16);overflow:hidden;flex:0 0 auto}
+  .progress-fill{height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,#34d399,#60a5fa);transition:width .2s ease}
+  .filters{display:flex;gap:3px;padding:3px;border-radius:9px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.16);flex:0 0 auto}
+  .filter-btn{
+    border:0;background:transparent;color:#cbd5e1;font-size:12px;font-weight:700;
+    padding:4px 10px;border-radius:6px;cursor:pointer;white-space:nowrap;transition:background .12s,color .12s;
+  }
+  .filter-btn:hover{color:#fff;background:rgba(255,255,255,.1)}
+  .filter-btn.active{background:#f8fafc;color:#0f172a}
+  .reset-btn{
+    border:1px solid rgba(248,113,113,.65);background:rgba(248,113,113,.14);color:#fecaca;
+    font-size:12px;font-weight:700;padding:6px 12px;border-radius:8px;cursor:pointer;white-space:nowrap;flex:0 0 auto;
+    transition:background .12s,color .12s;
+  }
+  .reset-btn:hover{background:rgba(248,113,113,.28);color:#fff}
+  /* ---------- 主体左右分栏 ---------- */
+  .workspace{flex:1;display:flex;min-height:0}
+  .sidebar{
+    width:400px;flex:0 0 400px;overflow-y:auto;padding:11px 9px 28px 11px;
+    background:#dde5ee;border-right:1px solid #94a3b8;scrollbar-width:thin;scrollbar-color:#94a3b8 transparent;
+  }
+  .sidebar::-webkit-scrollbar{width:9px}
+  .sidebar::-webkit-scrollbar-thumb{background:#94a3b8;border-radius:99px;border:2px solid #dde5ee}
+  .sidebar::-webkit-scrollbar-track{background:transparent}
+  .sidebar-empty{
+    display:none;padding:28px 16px;text-align:center;color:#475569;font-size:13px;font-weight:600;
+    background:#f8fafc;border:1.5px dashed #94a3b8;border-radius:10px;
+  }
+  .sidebar-empty.show{display:block}
+  /* ---------- 查验卡片 ---------- */
+  .card{
+    position:relative;background:var(--panel);border:1.5px solid var(--line);border-radius:10px;
+    padding:9px 10px 9px;margin-bottom:9px;cursor:pointer;
+    box-shadow:0 1px 2px rgba(15,23,42,.06);
+    transition:border-color .12s,box-shadow .12s,background .12s;
+  }
+  .card:hover{border-color:#64748b;box-shadow:0 2px 9px rgba(15,23,42,.11)}
+  .card.status-pass{border-left:4px solid #059669;background:#f3fdf8}
+  .card.status-fail{border-left:4px solid #dc2626;background:#fff5f5}
+  .card.active{border-color:#2563eb;background:#f5f9ff;box-shadow:0 0 0 2px rgba(37,99,235,.25),0 4px 12px rgba(37,99,235,.14)}
+  .card.active.status-pass{border-left-color:#059669;background:#f0fbf6}
+  .card.active.status-fail{border-left-color:#dc2626;background:#fff3f3}
+  .card-head{display:flex;align-items:center;gap:6px;margin-bottom:5px;flex-wrap:wrap}
+  .card-num{
+    font-weight:800;font-size:12px;color:#1d4ed8;background:#dbeafe;padding:1px 6px;border-radius:5px;
+    flex:0 0 auto;font-variant-numeric:tabular-nums;
+  }
+  .card-fmt{
+    font-size:11px;font-weight:700;color:#334155;background:#e2e8f0;border:1px solid #cbd5e1;
+    padding:1px 6px;border-radius:5px;white-space:nowrap;flex:0 0 auto;
+  }
+  .card-title{margin:0;font-size:13px;font-weight:700;line-height:1.35;flex:1 1 100%;order:5;color:#0f172a}
+  .card-flag{
+    display:none;font-size:10.5px;font-weight:800;padding:1px 6px;border-radius:99px;white-space:nowrap;flex:0 0 auto;
+    background:#2563eb;color:#fff;
+  }
+  .card.active .card-flag{display:inline-block}
+  .card-tag{
+    display:none;font-size:10.5px;font-weight:800;padding:1px 7px;border-radius:99px;white-space:nowrap;flex:0 0 auto;
+  }
+  .card-tag.pass{display:inline-block;background:#059669;color:#fff}
+  .card-tag.fail{display:inline-block;background:#dc2626;color:#fff}
+  .card-row{display:flex;gap:5px;font-size:12px;line-height:1.5;margin:4px 0;color:#1f2937}
+  .card-row .lab{
+    flex:0 0 auto;font-weight:800;font-size:10.5px;padding:0 5px;border-radius:4px;height:18px;line-height:17px;
+    margin-top:1px;white-space:nowrap;
+  }
+  .lab.issue{background:#fef3c7;color:#92400e;border:1px solid #fcd34d}
+  .lab.steps{background:#dcfce7;color:#166534;border:1px solid #86efac}
+  .card-row .txt{flex:1;min-width:0;word-break:break-word}
+  .card-row code{
+    font-family:ui-monospace,SFMono-Regular,Consolas,"Courier New",monospace;font-size:11.5px;
+    background:#f1f5f9;border:1px solid #cbd5e1;border-radius:4px;padding:0 3px;color:#0f172a;
+    word-break:break-all;
+  }
+  .card-row kbd{
+    font-family:ui-monospace,SFMono-Regular,Consolas,"Courier New",monospace;font-size:11px;
+    background:#0f172a;color:#f8fafc;border-radius:4px;padding:0 4px;border:1px solid #334155;white-space:nowrap;
+  }
+  .card-actions{display:flex;align-items:center;gap:5px;margin-top:7px;flex-wrap:wrap}
+  .btn{
+    font-size:11.5px;font-weight:700;border-radius:7px;padding:4px 9px;cursor:pointer;
+    border:1.5px solid transparent;white-space:nowrap;line-height:1.35;transition:background .12s,color .12s,box-shadow .12s;
+  }
+  .btn-load{background:#1d4ed8;color:#fff;border-color:#1d4ed8}
+  .btn-load:hover{background:#1e40af;border-color:#1e40af}
+  .btn-open{background:#fff;color:#334155;border-color:#94a3b8}
+  .btn-open:hover{background:#f1f5f9;color:#0f172a}
+  .btn-pass{background:#fff;color:#047857;border-color:#6ee7b7}
+  .btn-pass:hover{background:#ecfdf5}
+  .btn-pass.on{background:#059669;color:#fff;border-color:#047857;box-shadow:0 0 0 2px rgba(5,150,105,.22)}
+  .btn-fail{background:#fff;color:#b91c1c;border-color:#fca5a5}
+  .btn-fail:hover{background:#fef2f2}
+  .btn-fail.on{background:#dc2626;color:#fff;border-color:#b91c1c;box-shadow:0 0 0 2px rgba(220,38,38,.22)}
+  .extra-row{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+  .btn-extra{
+    background:#f5f3ff;color:#6d28d9;border:1.5px dashed #a78bfa;font-size:11px;font-weight:700;
+    padding:2px 9px;border-radius:99px;cursor:pointer;white-space:nowrap;transition:background .12s,color .12s;
+  }
+  .btn-extra:hover{background:#ede9fe}
+  .btn-extra.on{background:#7c3aed;color:#fff;border-style:solid;border-color:#6d28d9}
+  /* ---------- 右侧主区 ---------- */
+  .stage{flex:1;min-width:0;display:flex;flex-direction:column;background:#0f172a}
+  .stage-toolbar{
+    flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:6px 11px;
+    background:#1e293b;color:#e2e8f0;border-bottom:1px solid #334155;flex-wrap:wrap;
+  }
+  .stage-title{
+    font-weight:700;font-size:12.5px;color:#f1f5f9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+    max-width:330px;
+  }
+  .stage-file{
+    font-family:ui-monospace,SFMono-Regular,Consolas,"Courier New",monospace;font-size:11.5px;
+    padding:2px 8px;border-radius:6px;background:rgba(148,163,184,.18);border:1px solid rgba(148,163,184,.34);
+    color:#bae6fd;white-space:nowrap;max-width:230px;overflow:hidden;text-overflow:ellipsis;
+  }
+  .tool-spacer{flex:1;min-width:4px}
+  .tool-group{display:flex;gap:3px;padding:2px;border-radius:8px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12)}
+  .tool-btn{
+    border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:#e2e8f0;
+    font-size:12px;font-weight:700;padding:4px 10px;border-radius:7px;cursor:pointer;white-space:nowrap;
+    transition:background .12s,border-color .12s,color .12s;
+  }
+  .tool-btn:hover{background:rgba(255,255,255,.17);color:#fff}
+  .tool-btn.active{background:#2563eb;border-color:#60a5fa;color:#fff}
+  .tool-group .tool-btn{border-color:transparent;background:transparent}
+  .tool-group .tool-btn:hover{background:rgba(255,255,255,.12)}
+  .tool-group .tool-btn.active{background:#2563eb;border-color:#60a5fa;color:#fff}
+  .frame-wrap{flex:1;min-height:0;display:flex;justify-content:center;align-items:stretch;background:#0b1220;overflow:hidden}
+  .frame-wrap iframe{width:100%;height:100%;border:0;background:#fff;display:block}
+  .frame-wrap.narrow{
+    padding:12px;
+    background:repeating-conic-gradient(#334155 0% 25%,#1e293b 0% 50%) 0 0/20px 20px;
+    align-items:stretch;
+  }
+  .frame-wrap.narrow iframe{
+    width:540px;max-width:100%;border-radius:8px;flex:0 1 540px;
+    box-shadow:0 0 0 1px rgba(148,163,184,.55),0 14px 34px rgba(0,0,0,.5);
+  }
+  @media (max-width:1100px){
+    .sidebar{width:340px;flex-basis:340px}
+    .brand h1{font-size:13.5px}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">QD</div>
+    <h1 id="pageHeading">QuickDoc 开发期修复查验台</h1>
+    <span class="dev-pill">DEV ONLY</span>
+  </div>
+  <div class="progress-box">
+    <span class="progress-badge" id="progressBadge">已查验 0 / 0</span>
+    <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+  </div>
+  <div class="filters" id="filters">
+    <button class="filter-btn active" data-filter="all" type="button">全部</button>
+    <button class="filter-btn" data-filter="pending" type="button">待查验</button>
+    <button class="filter-btn" data-filter="pass" type="button">已通过</button>
+    <button class="filter-btn" data-filter="fail" type="button">有问题</button>
+  </div>
+  <button class="reset-btn" id="resetBtn" type="button">全部重置</button>
+</header>
+
+<main class="workspace">
+  <aside class="sidebar" id="sidebar" aria-label="查验条目列表">
+    <div class="sidebar-empty" id="sidebarEmpty">当前筛选条件下没有查验条目</div>
+  </aside>
+
+  <section class="stage" aria-label="预览区">
+    <div class="stage-toolbar">
+      <span class="stage-title" id="stageTitle">—</span>
+      <span class="stage-file" id="stageFile" title="当前加载的文件">未加载</span>
+      <span class="tool-spacer"></span>
+      <div class="tool-group" aria-label="视口宽度">
+        <button class="tool-btn active" id="vpFit" type="button" data-viewport="fit">自适应 100%</button>
+        <button class="tool-btn" id="vpnarrow" type="button" data-viewport="narrow">模拟窄侧栏 540px</button>
+      </div>
+      <button class="tool-btn" id="reloadBtn" type="button">重新加载当前文件 ↻</button>
+      <button class="tool-btn" id="openNewBtn" type="button">新标签打开 ↗</button>
+    </div>
+    <div class="frame-wrap" id="frameWrap">
+      <iframe id="previewFrame" title="QuickDoc 预览" src="about:blank"></iframe>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var STORAGE_KEY = 'qd_dev_verify_default';
+  var ITEMS = [];
+  var ITEM_MAP = {};
+
+  var state = {
+    statuses: {},
+    currentId: null,
+    viewport: 'fit',
+    filter: 'all'
+  };
+
+  var fixturesDir = '';
+  var manifestReady = false;
+  var currentLoaded = null;
+  var cardEls = {};
+
+  var pageHeading = document.getElementById('pageHeading');
+  var sidebar = document.getElementById('sidebar');
+  var sidebarEmpty = document.getElementById('sidebarEmpty');
+  var progressBadge = document.getElementById('progressBadge');
+  var progressFill = document.getElementById('progressFill');
+  var filtersEl = document.getElementById('filters');
+  var resetBtn = document.getElementById('resetBtn');
+  var stageTitle = document.getElementById('stageTitle');
+  var stageFile = document.getElementById('stageFile');
+  var frameWrap = document.getElementById('frameWrap');
+  var previewFrame = document.getElementById('previewFrame');
+  var reloadBtn = document.getElementById('reloadBtn');
+  var openNewBtn = document.getElementById('openNewBtn');
+  var vpFit = document.getElementById('vpFit');
+  var vpNarrow = document.getElementById('vpnarrow');
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function joinPath(dir, name) {
+    if (!name) return '';
+    if (/^[a-zA-Z]:[\\/]|^\//.test(name)) return name;
+    if (!dir) return name;
+    var sep = dir.indexOf('\\') !== -1 ? '\\' : '/';
+    return dir.replace(/[\\/]+$/, '') + sep + name;
+  }
+
+  function loadPersisted() {
+    var saved = null;
+    try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch (e) { saved = null; }
+    if (!saved || typeof saved !== 'object') return;
+    if (saved.statuses && typeof saved.statuses === 'object') {
+      Object.keys(saved.statuses).forEach(function (k) {
+        var v = saved.statuses[k];
+        if (ITEM_MAP[k] && (v === 'pass' || v === 'fail')) state.statuses[k] = v;
+      });
+    }
+    if (saved.currentId != null && ITEM_MAP[String(saved.currentId)]) state.currentId = String(saved.currentId);
+    if (saved.viewport === 'narrow' || saved.viewport === 'fit') state.viewport = saved.viewport;
+  }
+
+  function persist() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        statuses: state.statuses,
+        currentId: state.currentId,
+        viewport: state.viewport
+      }));
+    } catch (e) { /* ignore */ }
+  }
+
+  function counts() {
+    var pass = 0, fail = 0;
+    ITEMS.forEach(function (it) {
+      var st = state.statuses[String(it.id)];
+      if (st === 'pass') pass++;
+      else if (st === 'fail') fail++;
+    });
+    return { pass: pass, fail: fail, checked: pass + fail, pending: ITEMS.length - pass - fail };
+  }
+
+  function buildCards() {
+    Object.keys(cardEls).forEach(function (k) {
+      if (cardEls[k] && cardEls[k].parentNode) cardEls[k].parentNode.removeChild(cardEls[k]);
+    });
+    cardEls = {};
+    ITEMS.forEach(function (it) {
+      var key = String(it.id);
+      var card = document.createElement('article');
+      card.className = 'card';
+      card.dataset.id = key;
+      card.setAttribute('tabindex', '0');
+
+      var extras = Array.isArray(it.extras) ? it.extras : (it.extra ? [it.extra] : []);
+      var extraHtml = extras.length
+        ? '<div class="extra-row">' + extras.map(function (ex) {
+          return '<button type="button" class="btn-extra" data-file="' + escapeHtml(ex.file) + '">' + escapeHtml(ex.label) + '</button>';
+        }).join('') + '</div>'
+        : '';
+
+      card.innerHTML =
+        '<div class="card-head">' +
+          '<span class="card-num">#' + escapeHtml(it.id) + '</span>' +
+          '<span class="card-fmt">' + escapeHtml(it.fmt || '通用') + '</span>' +
+          '<span class="card-flag">查验中</span>' +
+          '<span class="card-tag"></span>' +
+          '<h3 class="card-title">' + escapeHtml(it.title || '') + '</h3>' +
+        '</div>' +
+        '<div class="card-row"><span class="lab issue">原问题</span><span class="txt">' + escapeHtml(it.issue || '') + '</span></div>' +
+        '<div class="card-row"><span class="lab steps">怎么测</span><span class="txt">' + (it.stepsHtml || escapeHtml(it.steps || '')) + '</span></div>' +
+        '<div class="card-actions">' +
+          '<button type="button" class="btn btn-load" data-action="load">在右侧加载</button>' +
+          '<button type="button" class="btn btn-open" data-action="open">新标签全屏打开 ↗</button>' +
+          '<button type="button" class="btn btn-pass" data-action="pass">✓ 通过</button>' +
+          '<button type="button" class="btn btn-fail" data-action="fail">✗ 打回</button>' +
+        '</div>' +
+        extraHtml;
+
+      card.addEventListener('keydown', function (e) {
+        if (e.target !== card) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          loadItem(key, null);
+        }
+      });
+
+      sidebar.insertBefore(card, sidebarEmpty);
+      cardEls[key] = card;
+    });
+  }
+
+  function refreshCard(id) {
+    var key = String(id);
+    var card = cardEls[key];
+    if (!card) return;
+    var st = state.statuses[key];
+    card.classList.toggle('active', state.currentId === key);
+    card.classList.toggle('status-pass', st === 'pass');
+    card.classList.toggle('status-fail', st === 'fail');
+
+    var tag = card.querySelector('.card-tag');
+    tag.classList.remove('pass', 'fail');
+    if (st === 'pass') { tag.textContent = '✓ 已通过'; tag.classList.add('pass'); }
+    else if (st === 'fail') { tag.textContent = '✗ 已打回'; tag.classList.add('fail'); }
+    else { tag.textContent = ''; }
+
+    var passBtn = card.querySelector('[data-action="pass"]');
+    var failBtn = card.querySelector('[data-action="fail"]');
+    passBtn.classList.toggle('on', st === 'pass');
+    failBtn.classList.toggle('on', st === 'fail');
+
+    Array.prototype.forEach.call(card.querySelectorAll('.btn-extra'), function (extraBtn) {
+      var isOn = !!(currentLoaded && currentLoaded.id === key && currentLoaded.extraFile === extraBtn.dataset.file);
+      extraBtn.classList.toggle('on', isOn);
+    });
+  }
+
+  function refreshProgress() {
+    var c = counts();
+    var total = ITEMS.length;
+    progressBadge.textContent = '已查验 ' + c.checked + ' / ' + total;
+    progressFill.style.width = (total ? (c.checked / total * 100) : 0).toFixed(1) + '%';
+    var labels = {
+      all: '全部 ' + total,
+      pending: '待查验 ' + c.pending,
+      pass: '已通过 ' + c.pass,
+      fail: '有问题 ' + c.fail
+    };
+    Array.prototype.forEach.call(filtersEl.querySelectorAll('.filter-btn'), function (btn) {
+      var f = btn.dataset.filter;
+      btn.textContent = labels[f];
+      btn.classList.toggle('active', state.filter === f);
+    });
+  }
+
+  function applyFilter() {
+    var visible = 0;
+    ITEMS.forEach(function (it) {
+      var key = String(it.id);
+      var card = cardEls[key];
+      if (!card) return;
+      var st = state.statuses[key] || 'pending';
+      var show = state.filter === 'all' ||
+        (state.filter === 'pending' && st === 'pending') ||
+        (state.filter === 'pass' && st === 'pass') ||
+        (state.filter === 'fail' && st === 'fail');
+      card.style.display = show ? '' : 'none';
+      if (show) visible++;
+    });
+    sidebarEmpty.classList.toggle('show', visible === 0);
+  }
+
+  function refreshAll() {
+    ITEMS.forEach(function (it) { refreshCard(it.id); });
+    refreshProgress();
+    applyFilter();
+  }
+
+  function refreshToolbar() {
+    var item = state.currentId != null ? ITEM_MAP[state.currentId] : null;
+    stageTitle.textContent = item ? ('#' + item.id + ' ' + (item.fmt || '') + ' · ' + (item.title || '')) : '—';
+    if (currentLoaded) {
+      stageFile.textContent = currentLoaded.fileName + (currentLoaded.extraFile ? '（副样本）' : '');
+      stageFile.title = currentLoaded.fullPath;
+    } else {
+      stageFile.textContent = '未加载';
+      stageFile.title = '';
+    }
+    vpFit.classList.toggle('active', state.viewport === 'fit');
+    vpNarrow.classList.toggle('active', state.viewport === 'narrow');
+    frameWrap.classList.toggle('narrow', state.viewport === 'narrow');
+  }
+
+  function navigateFrame(url) {
+    var prev = previewFrame.getAttribute('src');
+    if (prev === url) {
+      try { previewFrame.contentWindow.location.reload(); return; } catch (e) { /* fall through */ }
+      previewFrame.setAttribute('src', 'about:blank');
+      setTimeout(function () { previewFrame.setAttribute('src', url); }, 30);
+      return;
+    }
+    previewFrame.setAttribute('src', url);
+  }
+
+  function loadItem(id, extraFile) {
+    var key = String(id);
+    var item = ITEM_MAP[key];
+    if (!item) return;
+    state.currentId = key;
+    var fileName = extraFile || item.file;
+    var fullPath = joinPath(fixturesDir, fileName);
+    var url = '/?file=' + encodeURIComponent(fullPath);
+    currentLoaded = {
+      id: key,
+      mainFile: item.file,
+      extraFile: extraFile || null,
+      fileName: fileName,
+      fullPath: fullPath,
+      url: url
+    };
+    refreshAll();
+    refreshToolbar();
+    persist();
+    if (manifestReady && fileName) navigateFrame(url);
+  }
+
+  function setStatus(id, st) {
+    var key = String(id);
+    if (!ITEM_MAP[key]) return;
+    if (state.statuses[key] === st) delete state.statuses[key];
+    else state.statuses[key] = st;
+    persist();
+    refreshAll();
+  }
+
+  function openInNewTab(id, extraFile) {
+    var key = String(id);
+    var item = ITEM_MAP[key];
+    if (!item) return;
+    var fileName = extraFile || item.file;
+    var url = '/?file=' + encodeURIComponent(joinPath(fixturesDir, fileName));
+    window.open(url, '_blank');
+  }
+
+  sidebar.addEventListener('click', function (e) {
+    var card = e.target.closest('.card');
+    if (!card) return;
+    var id = card.dataset.id;
+    var extraBtn = e.target.closest('.btn-extra');
+    if (extraBtn) { e.stopPropagation(); loadItem(id, extraBtn.dataset.file); return; }
+    var btn = e.target.closest('button');
+    if (btn) {
+      var act = btn.dataset.action;
+      if (act === 'load') loadItem(id, null);
+      else if (act === 'pass') setStatus(id, 'pass');
+      else if (act === 'fail') setStatus(id, 'fail');
+      else if (act === 'open') openInNewTab(id, null);
+      return;
+    }
+    loadItem(id, null);
+  });
+
+  filtersEl.addEventListener('click', function (e) {
+    var btn = e.target.closest('.filter-btn');
+    if (!btn) return;
+    state.filter = btn.dataset.filter;
+    refreshProgress();
+    applyFilter();
+  });
+
+  resetBtn.addEventListener('click', function () {
+    state.statuses = {};
+    persist();
+    refreshAll();
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-viewport]'), function (btn) {
+    btn.addEventListener('click', function () {
+      state.viewport = btn.dataset.viewport === 'narrow' ? 'narrow' : 'fit';
+      persist();
+      refreshToolbar();
+    });
+  });
+
+  reloadBtn.addEventListener('click', function () {
+    if (currentLoaded) navigateFrame(currentLoaded.url);
+  });
+
+  openNewBtn.addEventListener('click', function () {
+    if (currentLoaded) window.open(currentLoaded.url, '_blank');
+    else if (state.currentId != null) openInNewTab(state.currentId, null);
+  });
+
+  function boot() {
+    fetch('/_verify/manifest.json', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        if (!j) return;
+        if (j.title) {
+          document.title = j.title;
+          pageHeading.textContent = j.title;
+        }
+        if (j.storageKey) STORAGE_KEY = j.storageKey;
+        if (typeof j.fixturesDir === 'string') fixturesDir = j.fixturesDir;
+        ITEMS = Array.isArray(j.items) ? j.items : [];
+        ITEM_MAP = {};
+        ITEMS.forEach(function (it) { ITEM_MAP[String(it.id)] = it; });
+      })
+      .finally(function () {
+        manifestReady = true;
+        loadPersisted();
+        if (state.currentId == null && ITEMS.length) state.currentId = String(ITEMS[0].id);
+        buildCards();
+        refreshAll();
+        refreshToolbar();
+        if (state.currentId != null) loadItem(state.currentId, null);
+      });
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

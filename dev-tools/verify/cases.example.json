@@ -1,0 +1,15 @@
+{
+  "title": "QuickDoc 修复查验台（示例模板）",
+  "storageKey": "qd_dev_verify_example",
+  "fixturesDir": "../../sidecars/viewer",
+  "items": [
+    {
+      "id": 1,
+      "fmt": "示例 · Markdown",
+      "title": "示例查验卡片（按需替换为当前 Bug 用例）",
+      "file": "../../README.md",
+      "issue": "在这里简述原 Bug 表现",
+      "stepsHtml": "① 点击左侧「在右侧加载」预览文档；② 按 <kbd>Ctrl+O</kbd> 测试大纲抽屉与跳转；③ 确认无误后点 <code>✓ 通过</code>。"
+    }
+  ]
+}
