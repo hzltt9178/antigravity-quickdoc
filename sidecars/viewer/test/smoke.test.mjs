@@ -665,6 +665,100 @@ async function run() {
     const dropExeBody = await dropExe.json();
     assert.equal(dropExeBody.code, 'BLOCKED_EXTENSION');
 
+    console.log('10. Testing cross-format jump/outline/SVG/HTML-preview/PPTX-order regressions...');
+    // 10a. Markdown fenced code block comments must NOT appear in outline
+    const mdFencePath = path.join(TEST_DIR, 'fence_outline.md');
+    fs.writeFileSync(mdFencePath, '# Real Heading\n\n```bash\n# Fake Comment Heading\n## Also Fake\n```\n\n## Second Real\n', 'utf8');
+    const mdFenceOpen = await (await fetch(baseUrl + '/api/file/open?path=' + encodeURIComponent(mdFencePath), { headers: authHeaders })).json();
+    assert.equal(mdFenceOpen.ok, true);
+    const mdTitles = (mdFenceOpen.parse.outline || []).map((o) => o.text);
+    assert.deepEqual(mdTitles, ['Real Heading', 'Second Real'], 'Markdown outline must skip fenced code comments');
+
+    // 10b. .svg must open as editable image with source content
+    const svgPath = path.join(TEST_DIR, 'icon.svg');
+    fs.writeFileSync(svgPath, '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#09f"/></svg>', 'utf8');
+    const svgOpen = await (await fetch(baseUrl + '/api/file/open?path=' + encodeURIComponent(svgPath), { headers: authHeaders })).json();
+    assert.equal(svgOpen.ok, true);
+    assert.equal(svgOpen.parse.kind, 'image', '.svg must use image kind for rotate/bg/zoom canvas');
+    assert.equal(svgOpen.parse.editable, true, '.svg must remain editable');
+    assert.ok(svgOpen.parse.content && svgOpen.parse.content.includes('<svg'), '.svg parse must include editable source');
+
+    // 10c. /api/file/html-preview injects read-only postMessage bridge without modifying disk file
+    const htmlPath = path.join(TEST_DIR, 'preview_bridge.html');
+    const htmlRaw = '<!doctype html><html><body><h2 id="sec2">Bridge Target</h2></body></html>';
+    fs.writeFileSync(htmlPath, htmlRaw, 'utf8');
+    const htmlRes = await fetch(baseUrl + '/api/file/html-preview?path=' + encodeURIComponent(htmlPath), { headers: authHeaders });
+    assert.equal(htmlRes.status, 200);
+    const htmlPreview = await htmlRes.text();
+    assert.ok(htmlPreview.includes('qd:find') && htmlPreview.includes('qd:jump-anchor'), 'HTML preview must inject postMessage bridge');
+    assert.equal(fs.readFileSync(htmlPath, 'utf8'), htmlRaw, 'Disk HTML file must remain untouched');
+
+    // 10d. DOCX TOC dot-leader / tab-page lines must NOT pollute inferred outline
+    const tocDocxZip = new JSZip();
+    tocDocxZip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`);
+    tocDocxZip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`);
+    tocDocxZip.file('word/document.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+  <w:p><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>目录</w:t></w:r></w:p>
+  <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>第一章 引言........1</w:t></w:r></w:p>
+  <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>第一章 引言</w:t></w:r></w:p>
+</w:body></w:document>`);
+    const tocDocxPath = path.join(TEST_DIR, 'toc_outline.docx');
+    fs.writeFileSync(tocDocxPath, await tocDocxZip.generateAsync({ type: 'nodebuffer' }));
+    const tocDocxOpen = await (await fetch(baseUrl + '/api/file/open?path=' + encodeURIComponent(tocDocxPath), { headers: authHeaders })).json();
+    assert.equal(tocDocxOpen.ok, true);
+    const docxTitles = (tocDocxOpen.parse.outline || []).map((o) => o.text);
+    assert.deepEqual(docxTitles, ['第一章 引言'], 'DOCX outline must exclude 目录 and TOC dot-leader lines');
+
+    // 10e. PPTX must follow presentation.xml sldIdLst order (slide2 before slide1) and map internal link target
+    const orderPptxZip = new JSZip();
+    orderPptxZip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+</Types>`);
+    orderPptxZip.file('ppt/presentation.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId2"/>
+    <p:sldId id="257" r:id="rId1"/>
+  </p:sldIdLst>
+</p:presentation>`);
+    orderPptxZip.file('ppt/_rels/presentation.xml.rels', `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+</Relationships>`);
+    orderPptxZip.file('ppt/slides/slide1.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>
+  <p:sp><p:txBody><a:p><a:r><a:t>Second In Deck</a:t></a:r></a:p></p:txBody></p:sp>
+</p:spTree></p:cSld></p:sld>`);
+    orderPptxZip.file('ppt/slides/slide2.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree>
+  <p:sp><p:txBody><a:p><a:r><a:rPr><a:hlinkClick r:id="rIdLink"/></a:rPr><a:t>First In Deck</a:t></a:r></a:p></p:txBody></p:sp>
+</p:spTree></p:cSld></p:sld>`);
+    orderPptxZip.file('ppt/slides/_rels/slide2.xml.rels', `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slide1.xml"/>
+</Relationships>`);
+    const orderPptxPath = path.join(TEST_DIR, 'ordered_deck.pptx');
+    fs.writeFileSync(orderPptxPath, await orderPptxZip.generateAsync({ type: 'nodebuffer' }));
+    const orderPptxOpen = await (await fetch(baseUrl + '/api/file/open?path=' + encodeURIComponent(orderPptxPath), { headers: authHeaders })).json();
+    assert.equal(orderPptxOpen.ok, true);
+    const slides = orderPptxOpen.parse.slides || [];
+    assert.equal(slides.length, 2);
+    assert.equal(slides[0].items[0].text, 'First In Deck', 'Slide order must follow presentation.xml sldIdLst');
+    assert.equal(slides[1].items[0].text, 'Second In Deck');
+    assert.equal(slides[0].items[0].links[0].slideIndex, 1, 'Internal link to slide1.xml must map to 0-based presentation index 1');
+
     console.log('\nALL SMOKE TESTS PASSED!');
   } finally {
     child.kill();

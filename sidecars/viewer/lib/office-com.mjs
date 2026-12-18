@@ -55,7 +55,11 @@ try {
   $app.DisplayAlerts = 0
   try { $app.AutomationSecurity = 3 } catch { }
   $doc = $app.Documents.Open($SourcePath, $false, $true, $false)
-  $doc.ExportAsFixedFormat($OutputPath, 17)
+  try {
+    $doc.ExportAsFixedFormat($OutputPath, 17, $false, 0, 0, 1, 1, 0, $true, $true, 1)
+  } catch {
+    $doc.ExportAsFixedFormat($OutputPath, 17)
+  }
   Write-Output 'OK'
 } finally {
   if ($doc -ne $null) { try { $doc.Close(0) } catch { } }
@@ -232,7 +236,7 @@ function appKindFor(filePath) {
 function cacheKey(filePath, mtimeMs) {
   const canonical = path.resolve(String(filePath)).toLowerCase().replace(/\\/g, '/');
   return crypto.createHash('sha256')
-    .update(`${canonical}|${Math.trunc(Number(mtimeMs) || 0)}`)
+    .update(`v2|${canonical}|${Math.trunc(Number(mtimeMs) || 0)}`)
     .digest('hex');
 }
 

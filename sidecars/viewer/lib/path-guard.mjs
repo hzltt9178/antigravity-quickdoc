@@ -34,14 +34,14 @@ register('pptx', ['.pptx', '.ppsx', '.potx']);
 register('sheet', ['.xlsx', '.csv', '.tsv', '.xls']);
 register('pdf', ['.pdf']);
 register('markdown', ['.md', '.markdown']);
-register('html', ['.html', '.htm', '.svg']);
+register('html', ['.html', '.htm']);
 register('code', [
   '.txt', '.json', '.yaml', '.yml', '.xml', '.toml', '.ini', '.log',
   '.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.css', '.scss',
   '.sql', '.sh', '.java', '.c', '.cpp', '.h', '.go', '.rs', '.rb', '.php',
   '.tex', '.bib', '.env', '.gitignore',
 ]);
-register('image', ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico']);
+register('image', ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.svg']);
 register('video', ['.mp4', '.webm']);
 register('audio', ['.mp3', '.wav', '.ogg', '.m4a']);
 
@@ -200,7 +200,7 @@ function validatePath(input) {
     name: path.basename(realPath),
     ext,
     kind,
-    editable: EDITABLE_BY_KIND.has(kind),
+    editable: EDITABLE_BY_KIND.has(kind) || ext === '.svg',
   };
 }
 

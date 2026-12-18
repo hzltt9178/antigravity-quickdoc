@@ -206,10 +206,19 @@ function patchParagraph(paragraphXml, rawText) {
   return output;
 }
 
+function isTocLikeParagraph(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (/^(目\s*录|contents|table of contents)$/i.test(t)) return true;
+  // Exclude plain-text TOC entries ending with dot leaders, tabs, or 3+ spaces plus a page number
+  if (/(?:[\.·…\-_\u2026]{2,}|[\t\u2002\u2003]+|\s{3,})\s*(?:[IVXLCDMivxlcdm]+|\d{1,4})\s*$/.test(t)) return true;
+  return false;
+}
+
 function inferHeadingLevel(text) {
   const t = String(text || '').trim();
-  if (!t || t.length > 55 || /[。；;]$/.test(t)) return 0;
-  if (/^(摘要|摘\s*要|Abstract|引言|结语|结论|参考文献|致谢|附录|目录)$/i.test(t)) return 1;
+  if (!t || t.length > 55 || /[。；;]$/.test(t) || isTocLikeParagraph(t)) return 0;
+  if (/^(摘要|摘\s*要|Abstract|引言|结语|结论|参考文献|致谢|附录)$/i.test(t)) return 1;
   if (/^第[一二三四五六七八九十百\d]+[章节部分]\s*\S*/.test(t)) return 1;
   if (/^[一二三四五六七八九十]+、\s*\S/.test(t)) return 1;
   if (/^\d+\.\d+\.\d+\s+\S/.test(t)) return 3;

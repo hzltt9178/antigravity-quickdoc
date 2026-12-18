@@ -235,6 +235,7 @@ function readBody(req, limit = 200 * 1024 * 1024) {
 
 function editableFor(kind, ext) {
   if (kind === 'sheet') return isSheetEditable(ext);
+  if (String(ext || '').toLowerCase() === '.svg') return true;
   return ['docx', 'pptx', 'markdown', 'html', 'code'].includes(kind);
 }
 
@@ -276,8 +277,26 @@ function isLockError(error) {
 function markdownOutline(content) {
   const outline = [];
   let lineNumber = 0;
+  let fenceChar = '';
+  let fenceLen = 0;
   for (const line of String(content).split(/\r?\n/)) {
     lineNumber += 1;
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      const len = fenceMatch[1].length;
+      if (!fenceChar) {
+        fenceChar = ch;
+        fenceLen = len;
+        continue;
+      }
+      if (ch === fenceChar && len >= fenceLen && fenceMatch[2].trim() === '') {
+        fenceChar = '';
+        fenceLen = 0;
+        continue;
+      }
+    }
+    if (fenceChar) continue;
     const match = line.match(/^(#{1,6})\s+(.*)$/);
     if (match) {
       outline.push({
@@ -777,13 +796,14 @@ async function buildFileParse(info, stat) {
       pdfUrl: `/api/office/pdf?path=${encodeURIComponent(info.path)}`,
     };
   }
-  if (info.kind === 'pdf' || info.kind === 'image' || info.kind === 'video' || info.kind === 'audio') {
+  const isSvgFile = info.kind === 'image' && info.ext === '.svg';
+  if (info.kind === 'pdf' || (info.kind === 'image' && !isSvgFile) || info.kind === 'video' || info.kind === 'audio') {
     return base;
   }
 
   // Protect against huge text files (> 5 MB)
   const MAX_TEXT_BYTES = 5 * 1024 * 1024;
-  if ((info.kind === 'markdown' || info.kind === 'html' || info.kind === 'code') && stat.size > MAX_TEXT_BYTES) {
+  if ((info.kind === 'markdown' || info.kind === 'html' || info.kind === 'code' || isSvgFile) && stat.size > MAX_TEXT_BYTES) {
     const fd = fs.openSync(info.path, 'r');
     try {
       const chunk = Buffer.alloc(512 * 1024);
@@ -796,6 +816,9 @@ async function buildFileParse(info, stat) {
   }
 
   const buffer = fs.readFileSync(info.path);
+  if (isSvgFile) {
+    return { ...base, content: buffer.toString('utf8') };
+  }
 
   if (info.kind === 'docx') {
     const parsed = await parseDocx(buffer);
@@ -941,6 +964,46 @@ async function handleApi(req, res, url) {
       }
     });
     stream.pipe(res);
+    return;
+  }
+
+  // ---------- GET /api/file/html-preview (sandboxed read-only find/scroll/zoom bridge) ----------
+  if (route === '/api/file/html-preview' && req.method === 'GET') {
+    const info = requirePath(res, url);
+    if (!info) return;
+    if (info.kind !== 'html') {
+      fail(res, 400, 'BAD_KIND', '仅支持 HTML 预览桥接');
+      return;
+    }
+    const stat = statSafe(info.path);
+    if (!stat) return fail(res, 404, 'NOT_FOUND', '文件不存在');
+    const rawHtml = fs.readFileSync(info.path, 'utf8');
+    const bridge = `<style data-qd-bridge="1">::highlight(quickdoc-find){background:rgba(255,214,10,.45);color:inherit}::highlight(quickdoc-find-active){background:rgba(255,149,0,.78);color:#111}@keyframes qdHtmlFlash{0%{background-color:rgba(47,111,235,.26)}100%{background-color:transparent}}.qd-html-flash{animation:qdHtmlFlash 1.5s ease-out}</style><script data-qd-bridge="1">(function(){
+var matches=[],activeIdx=0,curZoom=1;
+function clearHl(){if(window.CSS&&CSS.highlights){try{CSS.highlights.delete('quickdoc-find');CSS.highlights.delete('quickdoc-find-active');}catch(e){}}}
+function scrollRange(r){if(!r)return;var rect=r.getBoundingClientRect();if(!rect||(!rect.width&&!rect.height)){var p=r.startContainer&&r.startContainer.parentElement;if(p)rect=p.getBoundingClientRect();}if(!rect)return;var curY=window.scrollY||document.documentElement.scrollTop||0;var curX=window.scrollX||document.documentElement.scrollLeft||0;var ty=Math.max(0,curY*curZoom+rect.top-window.innerHeight*0.38)/curZoom;var tx=rect.left<20||rect.right>window.innerWidth-20?Math.max(0,(curX*curZoom+rect.left-window.innerWidth*0.35)/curZoom):curX;window.scrollTo({top:ty,left:tx,behavior:'smooth'});}
+function applyActive(){if(!matches.length)return;var r=matches[activeIdx];if(window.CSS&&CSS.highlights&&window.Highlight){try{var h=new Highlight();h.add(r);CSS.highlights.set('quickdoc-find-active',h);}catch(e){}}scrollRange(r);}
+function runFind(term,cs,idx){clearHl();matches=[];activeIdx=0;if(!term||!document.body){parent.postMessage({type:'qd:find-result',total:0,index:0},'*');return;}var needle=cs?term:term.toLowerCase();var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{acceptNode:function(n){if(!n.nodeValue)return NodeFilter.FILTER_REJECT;var p=n.parentElement;if(!p||p.closest('script,style,[data-qd-bridge]'))return NodeFilter.FILTER_REJECT;return NodeFilter.FILTER_ACCEPT;}});var node;while((node=w.nextNode())){var t=cs?node.nodeValue:node.nodeValue.toLowerCase();var pos=0,hit;while((hit=t.indexOf(needle,pos))>=0){var r=document.createRange();r.setStart(node,hit);r.setEnd(node,hit+term.length);matches.push(r);pos=hit+Math.max(1,term.length);}}if(window.CSS&&CSS.highlights&&window.Highlight&&matches.length){try{var hl=new Highlight();for(var i=0;i<matches.length;i++)hl.add(matches[i]);CSS.highlights.set('quickdoc-find',hl);}catch(e){}}if(matches.length){activeIdx=typeof idx==='number'?((idx%matches.length)+matches.length)%matches.length:0;applyActive();}parent.postMessage({type:'qd:find-result',total:matches.length,index:activeIdx},'*');}
+function jumpAnchor(anc){if(!anc)return;var id=String(anc).replace(/^#/,'');var dec=id;try{dec=decodeURIComponent(id);}catch(e){}var el=document.getElementById(id)||document.getElementById(dec)||document.querySelector('[name="'+CSS.escape(dec)+'"]');if(!el){var want=dec.trim().toLowerCase().replace(/\\s+/g,'-');var hs=document.querySelectorAll('h1,h2,h3,h4,h5,h6,[id]');for(var i=0;i<hs.length;i++){var ht=(hs[i].textContent||'').trim().toLowerCase().replace(/\\s+/g,'-');if(ht===want||ht.indexOf(want)>=0){el=hs[i];break;}}}if(el){el.scrollIntoView({behavior:'smooth',block:'center'});el.classList.remove('qd-html-flash');void el.offsetWidth;el.classList.add('qd-html-flash');}}
+window.addEventListener('message',function(ev){var d=ev&&ev.data;if(!d||typeof d!=='object')return;if(d.type==='qd:find')runFind(d.term,!!d.caseSensitive,d.index);else if(d.type==='qd:find-step'){if(matches.length){activeIdx=((activeIdx+(d.delta||1))%matches.length+matches.length)%matches.length;applyActive();parent.postMessage({type:'qd:find-result',total:matches.length,index:activeIdx},'*');}}else if(d.type==='qd:find-clear'){clearHl();matches=[];activeIdx=0;}else if(d.type==='qd:set-zoom'){var nz=Math.max(0.5,Math.min(3,Number(d.zoom)||1));var prev=curZoom||1;var y=window.scrollY||document.documentElement.scrollTop||0;curZoom=nz;document.documentElement.style.zoom=String(nz);window.scrollTo(window.scrollX||0,Math.max(0,y*(nz/prev)));}else if(d.type==='qd:restore-scroll'){window.scrollTo(0,Math.max(0,Number(d.scrollTop)||0));}else if(d.type==='qd:jump-anchor'){jumpAnchor(d.anchor);}});
+var stTimer=0;window.addEventListener('scroll',function(){clearTimeout(stTimer);stTimer=setTimeout(function(){parent.postMessage({type:'qd:html-scroll',scrollTop:Math.round(window.scrollY||document.documentElement.scrollTop||0)},'*');},60);},{passive:true});
+window.addEventListener('wheel',function(e){if(e.ctrlKey||e.metaKey){e.preventDefault();parent.postMessage({type:'qd:html-wheel-zoom',deltaY:e.deltaY},'*');}},{passive:false});
+window.addEventListener('keydown',function(e){var mod=e.ctrlKey||e.metaKey;if(mod&&(e.key==='f'||e.key==='F'||e.key==='o'||e.key==='O'||e.key==='p'||e.key==='P')){e.preventDefault();parent.postMessage({type:'qd:shortcut',key:e.key.toLowerCase()},'*');}else if(e.altKey&&!mod&&(e.key==='ArrowLeft'||e.key==='ArrowRight')){e.preventDefault();parent.postMessage({type:'qd:shortcut',key:e.key},'*');}else if(!mod&&e.key==='Escape'){parent.postMessage({type:'qd:shortcut',key:'Escape'},'*');}});
+function notifyReady(){parent.postMessage({type:'qd:html-ready',scrollTop:Math.round(window.scrollY||document.documentElement.scrollTop||0)},'*');}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',notifyReady);else notifyReady();
+})();<\/script>`;
+    const injectAt = rawHtml.search(/<\/body\s*>/i);
+    const outHtml = injectAt >= 0
+      ? (rawHtml.slice(0, injectAt) + bridge + rawHtml.slice(injectAt))
+      : (rawHtml + bridge);
+    const bodyBuf = Buffer.from(outHtml, 'utf8');
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': bodyBuf.length,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(bodyBuf);
     return;
   }
 

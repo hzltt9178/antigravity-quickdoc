@@ -224,10 +224,23 @@ async function readSlideRels(zip, slideNumberValue) {
   return map;
 }
 
-function extractParagraphLinks(fragment, relMap, currentSlideIdx, totalSlides) {
+function extractParagraphLinks(fragment, relMap, currentSlideIdx, totalSlides, slideOrderMap, currentSlideDir) {
   const links = [];
   const seen = new Set();
   const runs = findElementRanges(fragment, 'a:r');
+  const resolveTargetSlideIndex = (targetStr) => {
+    const clean = String(targetStr || '').split('#')[0].trim();
+    if (!clean) return null;
+    if (slideOrderMap) {
+      const normPath = path.posix.normalize(path.posix.join(currentSlideDir || 'ppt/slides', clean));
+      if (slideOrderMap.has(normPath)) return slideOrderMap.get(normPath);
+      const base = path.posix.basename(clean).toLowerCase();
+      if (slideOrderMap.has(base)) return slideOrderMap.get(base);
+    }
+    const sm = clean.match(/slide(\d+)\.xml/i);
+    if (sm) return Math.max(0, Number(sm[1]) - 1);
+    return null;
+  };
   const inspectChunk = (chunk, label) => {
     const hlRe = /<a:hlinkClick\b[^>]*\/?>/gi;
     let m;
@@ -253,13 +266,15 @@ function extractParagraphLinks(fragment, relMap, currentSlideIdx, totalSlides) {
       if (!link && rel && rel.target) {
         if (/^External$/i.test(rel.targetMode) || /^(https?|mailto):/i.test(rel.target)) {
           link = { text: label, href: rel.target, tooltip, source: 'native' };
-        } else {
-          const sm = rel.target.match(/slide(\d+)\.xml/i);
-          if (sm) {
-            link = { text: label, slideIndex: Math.max(0, Number(sm[1]) - 1), tooltip, source: 'native' };
+        } else if (/slide\d+\.xml/i.test(rel.target)) {
+          const mappedIdx = resolveTargetSlideIndex(rel.target);
+          if (mappedIdx !== null && mappedIdx >= 0 && mappedIdx < totalSlides) {
+            link = { text: label, slideIndex: mappedIdx, tooltip, source: 'native' };
           } else {
-            link = { text: label, href: rel.target, tooltip, source: 'native' };
+            link = { text: label, slideIndex: mappedIdx ?? 0, tooltip, source: 'native' };
           }
+        } else {
+          link = { text: label, href: rel.target, tooltip, source: 'native' };
         }
       }
       if (link) {
@@ -273,7 +288,9 @@ function extractParagraphLinks(fragment, relMap, currentSlideIdx, totalSlides) {
   };
   for (const r of runs) {
     const chunk = fragment.slice(r.start, r.end);
-    inspectChunk(chunk, textOf(chunk).trim());
+    const lbl = textOf(chunk).trim();
+    if (!lbl) continue;
+    inspectChunk(chunk, lbl);
   }
   if (!links.length) {
     inspectChunk(fragment, textOf(fragment).trim());
@@ -281,12 +298,60 @@ function extractParagraphLinks(fragment, relMap, currentSlideIdx, totalSlides) {
   return links;
 }
 
+async function resolveOrderedSlideNames(zip) {
+  const allSlideSet = new Set(
+    Object.keys(zip.files).filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name)),
+  );
+  const ordered = [];
+  const presFile = zip.file('ppt/presentation.xml');
+  const presRelsFile = zip.file('ppt/_rels/presentation.xml.rels');
+  if (presFile && presRelsFile) {
+    try {
+      const [presXml, relsXml] = await Promise.all([
+        presFile.async('string'),
+        presRelsFile.async('string'),
+      ]);
+      const relTargetById = new Map();
+      const relRe = /<Relationship\b[^>]*\/?>/gi;
+      let rm;
+      while ((rm = relRe.exec(relsXml))) {
+        const id = attribute(rm[0], 'Id');
+        const target = decodeXml(attribute(rm[0], 'Target'));
+        if (id && target) {
+          const resolved = path.posix.normalize(path.posix.join('ppt', target.replace(/^\/+/, '')));
+          relTargetById.set(id, resolved);
+        }
+      }
+      const sldLstMatch = presXml.match(/<p:sldIdLst\b[^>]*>([\s\S]*?)<\/p:sldIdLst>/i);
+      const sldScope = sldLstMatch ? sldLstMatch[1] : presXml;
+      const sldRe = /<p:sldId\b[^>]*\/?>/gi;
+      let sm;
+      while ((sm = sldRe.exec(sldScope))) {
+        const rid = attribute(sm[0], 'r:id') || attribute(sm[0], 'id');
+        const targetPath = rid ? relTargetById.get(rid) : null;
+        if (targetPath && allSlideSet.has(targetPath) && !ordered.includes(targetPath)) {
+          ordered.push(targetPath);
+        }
+      }
+    } catch {
+      /* fall back to numeric order */
+    }
+  }
+  const remaining = [...allSlideSet]
+    .filter((name) => !ordered.includes(name))
+    .sort((a, b) => slideNumber(a) - slideNumber(b));
+  return [...ordered, ...remaining];
+}
+
 /** Parse slide shapes, tables and speaker notes. */
 export async function parsePptx(buffer) {
   const zip = await JSZip.loadAsync(buffer);
-  const slideNames = Object.keys(zip.files)
-    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
-    .sort((a, b) => slideNumber(a) - slideNumber(b));
+  const slideNames = await resolveOrderedSlideNames(zip);
+  const slideOrderMap = new Map();
+  slideNames.forEach((name, idx) => {
+    slideOrderMap.set(name, idx);
+    slideOrderMap.set(path.posix.basename(name).toLowerCase(), idx);
+  });
 
   const slides = [];
   const totalSlides = slideNames.length;
@@ -299,11 +364,12 @@ export async function parsePptx(buffer) {
     const relMap = await readSlideRels(zip, number);
     const paragraphs = findElementRanges(xml, 'a:p');
     const cells = findElementRanges(xml, 'a:tc');
+    const slideDir = path.posix.dirname(name);
 
     const items = paragraphs.map((range, index) => {
       const fragment = xml.slice(range.start, range.end);
       const inCell = cells.some((cell) => cell.start <= range.start && range.end <= cell.end);
-      const links = extractParagraphLinks(fragment, relMap, si, totalSlides);
+      const links = extractParagraphLinks(fragment, relMap, si, totalSlides, slideOrderMap, slideDir);
       const item = {
         id: `s${number}_p${index}`,
         type: inCell ? 'table-cell' : 'text',
