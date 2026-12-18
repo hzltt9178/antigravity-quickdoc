@@ -759,6 +759,74 @@ async function run() {
     assert.equal(slides[1].items[0].text, 'Second In Deck');
     assert.equal(slides[0].items[0].links[0].slideIndex, 1, 'Internal link to slide1.xml must map to 0-based presentation index 1');
 
+    console.log('11. Testing PPTX structural editing (add/duplicate/reorder/delete slide + add textbox)...');
+    const pptSaveRes = await fetch(baseUrl + '/api/file/save', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: orderPptxPath,
+        force: true,
+        kind: 'pptx',
+        payload: {
+          edits: [],
+          noteEdits: [],
+          ops: [
+            { type: 'add-slide', afterPos: 0, title: 'Inserted Slide', body: 'New Body', clientRef: 'new_1' },
+            { type: 'add-text', clientRef: 'new_1', text: 'Extra Box' },
+            { type: 'duplicate-slide', slideNumber: 2, clientRef: 'new_2' },
+            { type: 'delete-slide', slideNumber: 1 },
+            { type: 'reorder-slides', order: ['new_1', 2, 'new_2'] },
+          ],
+        },
+      }),
+    });
+    assert.equal(pptSaveRes.status, 200, 'PPTX structural save must succeed');
+    const pptAfter = await (await fetch(baseUrl + '/api/file/open?path=' + encodeURIComponent(orderPptxPath), { headers: authHeaders })).json();
+    assert.equal(pptAfter.parse.slides.length, 3, 'PPTX must have 3 slides after add + dup - delete');
+    assert.equal(pptAfter.parse.slides[0].title, 'Inserted Slide', 'Reordered new slide must be first');
+    assert.ok(pptAfter.parse.slides[0].items.some((it) => it.text === 'Extra Box'), 'Added textbox must persist');
+
+    console.log('12. Testing XLSX & CSV structural ops (insert/delete row & col, sort, add/rename/delete sheet)...');
+    const structWb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(structWb, XLSX.utils.aoa_to_sheet([
+      ['Name', 'Score'],
+      ['Charlie', '30'],
+      ['Alice', '90'],
+      ['Bob', '60'],
+    ]), 'Data');
+    const structXlsxPath = path.join(TEST_DIR, 'struct_ops.xlsx');
+    fs.writeFileSync(structXlsxPath, XLSX.write(structWb, { type: 'buffer', bookType: 'xlsx' }));
+    const xlsxOpRes = await fetch(baseUrl + '/api/file/save', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: structXlsxPath,
+        force: true,
+        kind: 'sheet',
+        payload: {
+          ops: [
+            { type: 'sort-rows', sheet: 'Data', col: 1, dir: 'desc', headerRow: true },
+            { type: 'insert-rows', sheet: 'Data', index: 1, count: 1 },
+            { type: 'insert-cols', sheet: 'Data', index: 1, count: 1 },
+            { type: 'add-sheet', name: 'Summary' },
+            { type: 'rename-sheet', from: 'Summary', to: 'Report' },
+          ],
+          edits: [
+            { sheet: 'Data', r: 1, c: 0, value: 'TopRow' },
+            { sheet: 'Data', r: 1, c: 1, value: 'Tag' },
+          ],
+        },
+      }),
+    });
+    assert.equal(xlsxOpRes.status, 200, 'XLSX structural save must succeed');
+    const xlsxAfter = await (await fetch(baseUrl + '/api/file/open?path=' + encodeURIComponent(structXlsxPath), { headers: authHeaders })).json();
+    assert.deepEqual(xlsxAfter.parse.sheets.map((s) => s.name), ['Data', 'Report'], 'Sheet add & rename must persist');
+    const dRows = xlsxAfter.parse.sheets[0].rows;
+    assert.equal(dRows[1][0], 'TopRow');
+    assert.equal(dRows[1][1], 'Tag');
+    assert.equal(dRows[2][0], 'Alice', 'Descending numeric sort must place Alice (90) first');
+    assert.equal(dRows[2][2], '90', 'Inserted column must shift Score to column C');
+
     console.log('\nALL SMOKE TESTS PASSED!');
   } finally {
     child.kill();

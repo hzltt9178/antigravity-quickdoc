@@ -31,9 +31,11 @@
   var state = {
     info: {}, recent: [], path: '', meta: null, parse: null, openSeq: 0,
     baseMtimeMs: 0, baseContent: '', content: '', lineEnding: '\n', baseSheetsJson: '',
-    sheets: null, sheetLinks: [], sheetFormulas: [], sheetEdits: new Map(), currentSheet: 0, sheetRowLimit: 500, sheetColLimit: 80,
+    sheets: null, sheetLinks: [], sheetFormulas: [], sheetEdits: new Map(), sheetOps: [], currentSheet: 0, sheetRowLimit: 500, sheetColLimit: 80,
+    sheetSel: null, sheetDragging: false, sheetFilters: new Map(), sheetHeaderRow: true, sheetFilterPopCol: -1,
     mode: 'preview', variant: 'fast', sourceMode: false,
     dirty: false, edits: new Map(), noteEdits: new Map(),
+    pptOps: [], pptClientSeq: 0, pptActiveSlide: 0, pptOrderChanged: false,
     zoom: 1, appliedDocZoom: 1, rotate: 0, bgIndex: 0,
     htmlScrollTop: 0, pendingHtmlAnchor: '', pendingHtmlScrollTop: null, htmlFindTotal: 0, htmlFindIndex: 0,
     outline: [], pdfDoc: null, pdfPages: [], pdfContainer: null, pdfTask: null,
@@ -334,8 +336,8 @@
     var m = $('#tbVariantMenu');
     if (!m.classList.contains('hidden')) { m.classList.add('hidden'); return; }
     var exact = !!(state.meta && state.meta.exactPdfAvailable);
-    var html = '<div class="menu-item' + (state.variant === 'fast' ? ' active' : '') + '" data-variant="fast">快速预览</div>';
-    if (exact) html += '<div class="menu-item' + (state.variant === 'office-pdf' ? ' active' : '') + '" data-variant="office-pdf">Office 精确视图</div>';
+    var html = '<button type="button" class="menu-item' + (state.variant === 'fast' ? ' active' : '') + '" data-variant="fast">快速预览</button>';
+    if (exact) html += '<button type="button" class="menu-item' + (state.variant === 'office-pdf' ? ' active' : '') + '" data-variant="office-pdf">Office 精确视图</button>';
     m.innerHTML = html;
     positionMenu(m, $('#btnPreview') || $('#tbFile'));
     m.classList.remove('hidden');
@@ -364,6 +366,8 @@
     $('#doc').innerHTML = '';
     $('#drawer').classList.add('hidden');
     $('#drawerHandle').classList.add('hidden');
+    $('#stage').classList.remove('drawer-open');
+    state.drawerOpen = false;
     $('#sheetbar').classList.add('hidden');
     $('#stage').classList.remove('with-sheet');
     renderTopBar();
@@ -398,9 +402,11 @@
     hideNotice(); closeFind(); closeSwitcher(); closeDrawer(); hideQuote();
     state.path = path; state.meta = null; state.parse = null;
     state.baseMtimeMs = 0; state.baseContent = ''; state.content = ''; state.lineEnding = '\n';
-    state.baseSheetsJson = ''; state.sheets = null; state.sheetLinks = []; state.sheetFormulas = []; state.sheetEdits.clear(); state.currentSheet = 0; state.sheetRowLimit = 500; state.sheetColLimit = 80;
+    state.baseSheetsJson = ''; state.sheets = null; state.sheetLinks = []; state.sheetFormulas = []; state.sheetEdits.clear(); state.sheetOps = []; state.currentSheet = 0; state.sheetRowLimit = 500; state.sheetColLimit = 80;
+    state.sheetSel = null; state.sheetDragging = false; state.sheetFilters = new Map(); state.sheetHeaderRow = true; closeSheetFilterPop();
     state.mode = 'preview'; state.variant = 'fast'; state.sourceMode = false;
     state.dirty = false; state.edits.clear(); state.noteEdits.clear();
+    state.pptOps = []; state.pptActiveSlide = 0; state.pptOrderChanged = false;
     state.zoom = 1; state.appliedDocZoom = 1; state.rotate = 0; state.bgIndex = 0;
     state.htmlScrollTop = 0; state.pendingHtmlAnchor = ''; state.pendingHtmlScrollTop = null; state.htmlFindTotal = 0; state.htmlFindIndex = 0;
     clearPdfState();
@@ -670,33 +676,179 @@
     if (state.variant === 'office-pdf') return renderOfficePdf();
     var doc = $('#doc');
     doc.classList.add('paper-mode');
-    var slides = state.parse.slides || [];
-    doc.innerHTML = '<div class="slides" id="slides"></div>';
+    var slides = (state.parse && state.parse.slides) || [];
+    if (state.pptActiveSlide >= slides.length) state.pptActiveSlide = Math.max(0, slides.length - 1);
+    doc.innerHTML =
+      '<div class="ppt-toolbar" id="pptToolbar">' +
+        '<button type="button" data-ppt-act="add-slide" title="在当前页后新建幻灯片">＋ 新建页</button>' +
+        '<button type="button" data-ppt-act="dup-slide" title="复制当前幻灯片">⧉ 复制页</button>' +
+        '<button type="button" data-ppt-act="move-up" title="上移当前页">↑ 上移</button>' +
+        '<button type="button" data-ppt-act="move-down" title="下移当前页">↓ 下移</button>' +
+        '<button type="button" data-ppt-act="add-text" title="在当前页添加文本框">＋ 文本框</button>' +
+        '<button type="button" class="danger" data-ppt-act="del-slide" title="删除当前幻灯片">✕ 删除页</button>' +
+        '<span class="ppt-tb-info" id="pptTbInfo">第 ' + (slides.length ? state.pptActiveSlide + 1 : 0) + '/' + slides.length + ' 页</span>' +
+      '</div>' +
+      '<div class="slides" id="slides"></div>';
     var root = $('#slides', doc);
     slides.forEach(function (s, si) {
-      var items = (s.items || []).map(function (it) {
-        return '<div class="slide-item' + (it.type === 'table-cell' ? ' cell' : '') + '"' +
-          (it.id ? ' data-item-id="' + esc(it.id) + '"' : '') + '>' + renderPptItemHtml(it) + '</div>';
+      var items = (s.items || []).map(function (it, ii) {
+        var extraAttr = '';
+        if (it.id) extraAttr += ' data-item-id="' + esc(it.id) + '"';
+        if (it._opIndex != null) extraAttr += ' data-ppt-op-idx="' + it._opIndex + '"' + (it._opField ? ' data-ppt-op-field="' + esc(it._opField) + '"' : '');
+        var editableAttr = state.mode === 'edit' ? ' contenteditable="plaintext-only"' : '';
+        return '<div class="slide-item-row">' +
+          '<div class="slide-item' + (it.type === 'table-cell' ? ' cell' : '') + '"' + extraAttr + editableAttr + '>' + renderPptItemHtml(it) + '</div>' +
+          (it.id ? '<button type="button" class="slide-item-del" data-ppt-del-item="' + esc(it.id) + '" data-slide-pos="' + si + '" data-item-pos="' + ii + '" title="删除此段">×</button>' : '') +
+          '</div>';
       }).join('');
       var noteText = s.notes || '';
       var sec = document.createElement('section');
-      sec.className = 'slide-card';
+      sec.className = 'slide-card' + (si === state.pptActiveSlide ? ' slide-active' : '');
       sec.setAttribute('data-slide-index', si);
       var slideNum = s.index != null ? s.index : (si + 1);
-      sec.innerHTML = '<div class="slide-paper">' +
-        '<div class="slide-title">' + esc(s.title || '') + '</div>' +
-        '<div class="slide-items">' + items + '</div></div>' +
+      var editableNote = state.mode === 'edit' ? ' contenteditable="plaintext-only"' : '';
+      sec.innerHTML =
+        '<div class="slide-edit-bar">' +
+          '<span class="se-num">第 ' + (si + 1) + ' 页</span>' +
+          '<button type="button" data-ppt-card-act="add-slide" data-slide-pos="' + si + '">＋ 后插页</button>' +
+          '<button type="button" data-ppt-card-act="dup-slide" data-slide-pos="' + si + '">复制</button>' +
+          '<button type="button" data-ppt-card-act="move-up" data-slide-pos="' + si + '" title="上移">↑</button>' +
+          '<button type="button" data-ppt-card-act="move-down" data-slide-pos="' + si + '" title="下移">↓</button>' +
+          '<button type="button" data-ppt-card-act="add-text" data-slide-pos="' + si + '">＋ 文本框</button>' +
+          '<button type="button" class="danger" data-ppt-card-act="del-slide" data-slide-pos="' + si + '" title="删除此页">删页</button>' +
+        '</div>' +
+        '<div class="slide-paper">' +
+          '<div class="slide-title">' + esc(s.title || '') + '</div>' +
+          '<div class="slide-items">' + items + '</div></div>' +
         '<div class="notes-bar" data-notes-toggle="' + si + '">' +
         (noteText ? '▾ 演讲者备注' : '＋ 演讲者备注') + '</div>' +
         '<div class="notes-body hidden" data-notes-body="' + si + '">' +
-        '<div class="notes-text" data-notes-id="' + esc(s.notesId || '') + '" data-slide-index="' + slideNum + '">' + esc(noteText) + '</div></div>';
+        '<div class="notes-text" data-notes-id="' + esc(s.notesId || '') + '" data-slide-index="' + slideNum + '"' + editableNote + '>' + esc(noteText) + '</div></div>';
       root.appendChild(sec);
     });
     state.outline = slides.map(function (s, i) {
       return { title: s.title || ('幻灯片 ' + (i + 1)), index: i, kind: 'ppt' };
     });
     var pg = $('#tbPage');
-    if (pg) pg.textContent = '1/' + slides.length;
+    if (pg) pg.textContent = (slides.length ? (state.pptActiveSlide + 1) : 0) + '/' + slides.length;
+  }
+  function setActivePptSlide(idx) {
+    var slides = (state.parse && state.parse.slides) || [];
+    if (!slides.length) return;
+    state.pptActiveSlide = Math.max(0, Math.min(slides.length - 1, idx));
+    $$('#slides .slide-card').forEach(function (c, i) {
+      c.classList.toggle('slide-active', i === state.pptActiveSlide);
+    });
+    var info = $('#pptTbInfo');
+    if (info) info.textContent = '第 ' + (state.pptActiveSlide + 1) + '/' + slides.length + ' 页';
+  }
+  function runPptAction(action, slidePos) {
+    if (!state.parse || state.parse.kind !== 'pptx' || !isEditable()) return;
+    var slides = state.parse.slides || [];
+    var pos = typeof slidePos === 'number' && !isNaN(slidePos) ? slidePos : state.pptActiveSlide;
+    if (pos < 0 || pos >= slides.length) pos = Math.max(0, slides.length - 1);
+    var cur = slides[pos];
+
+    if (action === 'add-slide') {
+      var ref = 'new_' + (++state.pptClientSeq);
+      var opIdx = state.pptOps.length;
+      state.pptOps.push({
+        type: 'add-slide',
+        afterPos: pos,
+        afterSlideNumber: cur && !cur._clientRef ? cur.index : undefined,
+        title: '新建幻灯片',
+        body: '点击此处编辑内容',
+        clientRef: ref
+      });
+      var newSlide = {
+        index: -state.pptClientSeq,
+        _clientRef: ref,
+        title: '新建幻灯片',
+        items: [
+          { id: '', type: 'text', text: '新建幻灯片', _opIndex: opIdx, _opField: 'title' },
+          { id: '', type: 'text', text: '点击此处编辑内容', _opIndex: opIdx, _opField: 'body' }
+        ],
+        notes: '',
+        notesId: null
+      };
+      slides.splice(pos + 1, 0, newSlide);
+      state.pptActiveSlide = pos + 1;
+      markDirty();
+      renderPptx();
+      buildDrawer();
+      jumpToSlide(state.pptActiveSlide);
+      toast('已新建第 ' + (state.pptActiveSlide + 1) + ' 页（按 Ctrl+S 保存生效）');
+      return;
+    }
+    if (action === 'dup-slide' && cur) {
+      var dRef = 'new_' + (++state.pptClientSeq);
+      state.pptOps.push({
+        type: 'duplicate-slide',
+        slideNumber: cur._clientRef ? undefined : cur.index,
+        clientRef: dRef,
+        sourceClientRef: cur._clientRef || undefined
+      });
+      var cloned = {
+        index: -state.pptClientSeq,
+        _clientRef: dRef,
+        title: cur.title || '',
+        items: (cur.items || []).map(function (it) { return { id: '', type: it.type, text: it.text }; }),
+        notes: '',
+        notesId: null
+      };
+      slides.splice(pos + 1, 0, cloned);
+      state.pptActiveSlide = pos + 1;
+      markDirty();
+      renderPptx();
+      buildDrawer();
+      jumpToSlide(state.pptActiveSlide);
+      toast('已复制为第 ' + (state.pptActiveSlide + 1) + ' 页（按 Ctrl+S 保存生效）');
+      return;
+    }
+    if (action === 'del-slide' && cur) {
+      if (slides.length <= 1) { toast('至少保留 1 页幻灯片'); return; }
+      state.pptOps.push({
+        type: 'delete-slide',
+        slideNumber: cur._clientRef ? undefined : cur.index,
+        clientRef: cur._clientRef || undefined
+      });
+      slides.splice(pos, 1);
+      state.pptActiveSlide = Math.min(pos, slides.length - 1);
+      markDirty();
+      renderPptx();
+      buildDrawer();
+      toast('已删除幻灯片（按 Ctrl+S 保存生效）');
+      return;
+    }
+    if ((action === 'move-up' || action === 'move-down') && cur) {
+      var target = action === 'move-up' ? pos - 1 : pos + 1;
+      if (target < 0 || target >= slides.length) return;
+      var tmp = slides[pos];
+      slides[pos] = slides[target];
+      slides[target] = tmp;
+      state.pptActiveSlide = target;
+      state.pptOrderChanged = true;
+      markDirty();
+      renderPptx();
+      buildDrawer();
+      jumpToSlide(target);
+      return;
+    }
+    if (action === 'add-text' && cur) {
+      var tOpIdx = state.pptOps.length;
+      state.pptOps.push({
+        type: 'add-text',
+        slideNumber: cur._clientRef ? undefined : cur.index,
+        clientRef: cur._clientRef || undefined,
+        text: '新建文本框内容'
+      });
+      cur.items = cur.items || [];
+      cur.items.push({ id: '', type: 'text', text: '新建文本框内容', _opIndex: tOpIdx, _opField: 'text' });
+      state.pptActiveSlide = pos;
+      markDirty();
+      renderPptx();
+      toast('已添加文本框');
+    }
   }
 
   // ---- office exact view / native pdf ----
@@ -1217,6 +1369,25 @@
   }
 
   // ---- code / text ----
+  function splitHighlightedLines(html) {
+    var rawLines = String(html || '').split(/\r?\n/);
+    var openTags = [];
+    return rawLines.map(function (line) {
+      var prefix = openTags.join('');
+      var tagRe = /<\/?span\b[^>]*>/gi;
+      var m;
+      while ((m = tagRe.exec(line))) {
+        if (/^<\//.test(m[0])) {
+          if (openTags.length) openTags.pop();
+        } else {
+          openTags.push(m[0]);
+        }
+      }
+      var suffix = '';
+      for (var k = openTags.length - 1; k >= 0; k--) suffix += '</span>';
+      return prefix + line + suffix;
+    });
+  }
   function renderCode() {
     var doc = $('#doc');
     if (state.mode === 'edit') return renderSourceEditor('codeSource');
@@ -1229,7 +1400,7 @@
       var inner = state.parse.highlightedHtml;
       inner = inner.replace(/^\s*<pre[^>]*>/i, '').replace(/<\/pre>\s*$/i, '');
       inner = inner.replace(/^\s*<code[^>]*>/i, '').replace(/<\/code>\s*$/i, '');
-      frags = inner.split(/\r?\n/);
+      frags = splitHighlightedLines(inner);
     }
     lines.forEach(function (line, i) {
       var row = document.createElement('div');
@@ -1278,13 +1449,58 @@
       else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ta.blur(); }
     });
   }
+  function syncTextareaBackdropScroll(ta) {
+    if (!ta) return;
+    var wrap = ta.parentElement;
+    if (!wrap || !wrap.classList.contains('source-editor-wrap')) return;
+    var inner = $('.source-backdrop-inner', wrap);
+    if (!inner) return;
+    inner.style.transform = 'translate(' + (-ta.scrollLeft) + 'px,' + (-ta.scrollTop) + 'px)';
+  }
+  function renderTextareaFindBackdrop(ta, matches, activeIdx) {
+    if (!ta) return;
+    var wrap = ta.parentElement;
+    if (!wrap || !wrap.classList.contains('source-editor-wrap')) return;
+    var inner = $('.source-backdrop-inner', wrap);
+    if (!inner) return;
+    if (!matches || !matches.length) {
+      inner.innerHTML = '';
+      return;
+    }
+    var val = ta.value || '';
+    var parts = [];
+    var cursor = 0;
+    for (var i = 0; i < matches.length; i++) {
+      var m = matches[i];
+      if (m.start < cursor || m.end > val.length) continue;
+      if (m.start > cursor) parts.push(esc(val.slice(cursor, m.start)));
+      parts.push('<mark class="qd-ta-hl' + (i === activeIdx ? ' active' : '') + '">' + esc(val.slice(m.start, m.end)) + '</mark>');
+      cursor = m.end;
+    }
+    if (cursor < val.length) parts.push(esc(val.slice(cursor)));
+    if (val.endsWith('\n')) parts.push('\n');
+    inner.innerHTML = parts.join('');
+    syncTextareaBackdropScroll(ta);
+  }
   function renderSourceEditor(id) {
     var doc = $('#doc');
     doc.innerHTML = '';
+    var wrap = document.createElement('div');
+    wrap.className = 'source-editor-wrap';
+    var bd = document.createElement('div');
+    bd.className = 'source-backdrop';
+    bd.setAttribute('aria-hidden', 'true');
+    var inner = document.createElement('div');
+    inner.className = 'source-backdrop-inner';
+    bd.appendChild(inner);
     var ta = document.createElement('textarea');
     ta.id = id; ta.className = 'source-editor'; ta.spellcheck = false;
+    ta.setAttribute('wrap', 'off');
     ta.value = state.content || '';
-    doc.appendChild(ta);
+    ta.addEventListener('scroll', function () { syncTextareaBackdropScroll(ta); });
+    wrap.appendChild(bd);
+    wrap.appendChild(ta);
+    doc.appendChild(wrap);
     requestAnimationFrame(function () { ta.focus(); });
   }
 
@@ -1320,25 +1536,465 @@
     }
     return '<div class="' + cls + '" data-r="' + r + '" data-c="' + c2 + '"' + attrs + '>' + esc(val) + '</div>';
   }
+  function getSheetMaxCols(sheet) {
+    var cols = 1;
+    var rows = (sheet && sheet.rows) || [];
+    for (var ri = 0; ri < rows.length; ri++) cols = Math.max(cols, (rows[ri] || []).length);
+    return cols;
+  }
+  function getSheetFilterMap() {
+    var k = String(state.currentSheet);
+    if (!state.sheetFilters.has(k)) state.sheetFilters.set(k, new Map());
+    return state.sheetFilters.get(k);
+  }
+  function getFilteredRowIndices(sheet) {
+    var rows = (sheet && sheet.rows) || [];
+    var fmap = state.sheetFilters.get(String(state.currentSheet));
+    if (!fmap || !fmap.size) {
+      var all = [];
+      for (var i = 0; i < rows.length; i++) all.push(i);
+      return all;
+    }
+    var out = [];
+    var startData = state.sheetHeaderRow ? 1 : 0;
+    for (var r = 0; r < rows.length; r++) {
+      if (r < startData) { out.push(r); continue; }
+      var row = rows[r] || [];
+      var pass = true;
+      fmap.forEach(function (allowedSet, colIdx) {
+        if (!pass) return;
+        var v = String(row[colIdx] == null ? '' : row[colIdx]);
+        if (!allowedSet.has(v)) pass = false;
+      });
+      if (pass) out.push(r);
+    }
+    return out;
+  }
+  function closeSheetFilterPop() {
+    var pop = $('#sheetFilterPop');
+    if (pop) pop.remove();
+    state.sheetFilterPopCol = -1;
+  }
+  function normalizeSheetSel(sheet) {
+    if (!sheet) return null;
+    var rows = sheet.rows || [];
+    var maxR = Math.max(0, rows.length - 1);
+    var maxC = Math.max(0, getSheetMaxCols(sheet) - 1);
+    if (!state.sheetSel) {
+      state.sheetSel = { type: 'cell', r1: 0, c1: 0, r2: 0, c2: 0, anchorR: 0, anchorC: 0 };
+    }
+    var s = state.sheetSel;
+    var r1 = Math.max(0, Math.min(maxR, Math.min(s.r1, s.r2)));
+    var r2 = Math.max(0, Math.min(maxR, Math.max(s.r1, s.r2)));
+    var c1 = Math.max(0, Math.min(maxC, Math.min(s.c1, s.c2)));
+    var c2 = Math.max(0, Math.min(maxC, Math.max(s.c1, s.c2)));
+    return { type: s.type, r1: r1, c1: c1, r2: r2, c2: c2, anchorR: Math.max(0, Math.min(maxR, s.anchorR)), anchorC: Math.max(0, Math.min(maxC, s.anchorC)) };
+  }
+  function updateSheetSelectionUI() {
+    var sheet = state.sheets && state.sheets[state.currentSheet];
+    if (!sheet) return;
+    var sel = normalizeSheetSel(sheet);
+    if (!sel) return;
+    $$('#sheetTable td.cell-sel, #sheetTable td.cell-active').forEach(function (el) { el.classList.remove('cell-sel', 'cell-active'); });
+    $$('#sheetTable thead th.col-sel').forEach(function (el) { el.classList.remove('col-sel'); });
+    $$('#sheetTable td.rownum.row-sel').forEach(function (el) { el.classList.remove('row-sel'); });
+
+    $$('#sheetTable thead th[data-col]').forEach(function (th) {
+      var c = +th.getAttribute('data-col');
+      if (c >= sel.c1 && c <= sel.c2) th.classList.add('col-sel');
+    });
+    $$('#sheetTable tbody tr[data-row]').forEach(function (tr) {
+      var r = +tr.getAttribute('data-row');
+      if (r < sel.r1 || r > sel.r2) return;
+      var rn = $('td.rownum', tr);
+      if (rn) rn.classList.add('row-sel');
+      $$('td > .cell[data-c]', tr).forEach(function (cellEl) {
+        var c = +cellEl.getAttribute('data-c');
+        if (c >= sel.c1 && c <= sel.c2) {
+          var td = cellEl.parentElement;
+          td.classList.add('cell-sel');
+          if (r === sel.anchorR && c === sel.anchorC) td.classList.add('cell-active');
+        }
+      });
+    });
+
+    var addrEl = $('#sheetAddr');
+    if (addrEl) {
+      if (sel.type === 'all') addrEl.textContent = '全表';
+      else if (sel.type === 'row') addrEl.textContent = sel.r1 === sel.r2 ? ('第 ' + (sel.r1 + 1) + ' 行') : ('第 ' + (sel.r1 + 1) + '-' + (sel.r2 + 1) + ' 行');
+      else if (sel.type === 'col') addrEl.textContent = sel.c1 === sel.c2 ? (colName(sel.c1) + ' 列') : (colName(sel.c1) + ':' + colName(sel.c2) + ' 列');
+      else if (sel.r1 === sel.r2 && sel.c1 === sel.c2) addrEl.textContent = colName(sel.c1) + (sel.r1 + 1);
+      else addrEl.textContent = colName(sel.c1) + (sel.r1 + 1) + ':' + colName(sel.c2) + (sel.r2 + 1);
+    }
+
+    var fx = $('#sheetFormulaInput');
+    if (fx) {
+      var fMap = (state.sheetFormulas && state.sheetFormulas[state.currentSheet]) || {};
+      var key = sel.anchorR + '_' + sel.anchorC;
+      var raw = fMap[key] != null ? fMap[key] : ((sheet.rows[sel.anchorR] || [])[sel.anchorC] || '');
+      if (document.activeElement !== fx) fx.value = raw;
+    }
+
+    var statsEl = $('#sheetStats');
+    if (statsEl) {
+      var cellCount = (sel.r2 - sel.r1 + 1) * (sel.c2 - sel.c1 + 1);
+      if (cellCount > 1 && cellCount <= 50000) {
+        var nonEmpty = 0, numCount = 0, sum = 0;
+        for (var r = sel.r1; r <= sel.r2; r++) {
+          var row = sheet.rows[r] || [];
+          for (var c = sel.c1; c <= sel.c2; c++) {
+            var v = String(row[c] == null ? '' : row[c]).trim();
+            if (!v) continue;
+            nonEmpty++;
+            var n = Number(v.replace(/,/g, ''));
+            if (isFinite(n)) { numCount++; sum += n; }
+          }
+        }
+        var txt = '已选 ' + cellCount + ' 格 · 计数 ' + nonEmpty;
+        if (numCount > 0) {
+          txt += ' · 求和 ' + (+sum.toFixed(4)) + ' · 均值 ' + (+(sum / numCount).toFixed(4));
+        }
+        statsEl.textContent = txt;
+      } else {
+        statsEl.textContent = '';
+      }
+    }
+  }
+  function setSheetSelection(nextSel) {
+    state.sheetSel = nextSel;
+    updateSheetSelectionUI();
+  }
+  function shiftSheetEditsAfterOp(sheetName, op, sortPerm) {
+    var next = new Map();
+    state.sheetEdits.forEach(function (ed, k) {
+      if (ed.sheet !== sheetName) { next.set(k, ed); return; }
+      var r = ed.r, c = ed.c;
+      if (op.type === 'insert-rows' && r >= op.index) r += op.count;
+      else if (op.type === 'delete-rows') {
+        if (r >= op.index && r < op.index + op.count) return;
+        if (r >= op.index + op.count) r -= op.count;
+      } else if (op.type === 'insert-cols' && c >= op.index) c += op.count;
+      else if (op.type === 'delete-cols') {
+        if (c >= op.index && c < op.index + op.count) return;
+        if (c >= op.index + op.count) c -= op.count;
+      } else if (op.type === 'sort-rows' && sortPerm) {
+        if (sortPerm.has(r)) r = sortPerm.get(r);
+      }
+      var nk = sheetName + '\0' + r + '\0' + c;
+      next.set(nk, { sheet: sheetName, r: r, c: c, value: ed.value });
+    });
+    state.sheetEdits = next;
+  }
+  function compareSheetVals(a, b) {
+    var sa = String(a == null ? '' : a).trim();
+    var sb = String(b == null ? '' : b).trim();
+    if (!sa && !sb) return 0;
+    if (!sa) return 1;
+    if (!sb) return -1;
+    var na = Number(sa.replace(/,/g, ''));
+    var nb = Number(sb.replace(/,/g, ''));
+    if (isFinite(na) && isFinite(nb)) return na - nb;
+    return sa.localeCompare(sb, 'zh-CN', { numeric: true, sensitivity: 'base' });
+  }
+  function runSheetAction(action, opt) {
+    var sheet = state.sheets && state.sheets[state.currentSheet];
+    if (!sheet) return;
+    var editable = isEditable();
+    var sel = normalizeSheetSel(sheet);
+    var rows = sheet.rows;
+    var cols = getSheetMaxCols(sheet);
+
+    if (action === 'copy') {
+      var lines = [];
+      for (var r = sel.r1; r <= sel.r2; r++) {
+        var row = rows[r] || [];
+        var vals = [];
+        for (var c = sel.c1; c <= sel.c2; c++) vals.push(String(row[c] == null ? '' : row[c]));
+        lines.push(vals.join('\t'));
+      }
+      var tsv = lines.join('\n');
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(tsv).then(function () { toast('已复制选区（可直接粘贴到 Excel）'); }).catch(function () { toast('复制失败'); });
+      }
+      return;
+    }
+    if (action === 'clear-filters') {
+      state.sheetFilters.delete(String(state.currentSheet));
+      closeSheetFilterPop();
+      renderSheet();
+      toast('已清除全部筛选');
+      return;
+    }
+    if (action === 'sort-asc' || action === 'sort-desc') {
+      var sortCol = (opt && typeof opt.col === 'number') ? opt.col : sel.anchorC;
+      var dir = action === 'sort-desc' ? 'desc' : 'asc';
+      var dirMul = dir === 'desc' ? -1 : 1;
+      var startR = state.sheetHeaderRow ? 1 : 0;
+      var idxs = [];
+      for (var ri = startR; ri < rows.length; ri++) idxs.push(ri);
+      idxs.sort(function (a, b) {
+        var va = (rows[a] || [])[sortCol] || '';
+        var vb = (rows[b] || [])[sortCol] || '';
+        var cmp = compareSheetVals(va, vb);
+        return cmp === 0 ? (a - b) : cmp * dirMul;
+      });
+      var perm = new Map();
+      var nextRows = rows.slice(0, startR);
+      idxs.forEach(function (origR, pos) {
+        perm.set(origR, startR + pos);
+        nextRows.push(rows[origR]);
+      });
+      sheet.rows = nextRows;
+      if (editable) {
+        var sOp = { type: 'sort-rows', sheet: sheet.name, col: sortCol, dir: dir, headerRow: !!state.sheetHeaderRow };
+        state.sheetOps.push(sOp);
+        shiftSheetEditsAfterOp(sheet.name, sOp, perm);
+        markDirty();
+      }
+      closeSheetFilterPop();
+      renderSheet();
+      toast('已按 ' + colName(sortCol) + ' 列' + (dir === 'asc' ? '升序' : '降序') + '排列');
+      return;
+    }
+    if (!editable) { toast('当前表格格式为只读，仅支持选择、复制、排序与筛选'); return; }
+
+    if (action === 'insert-row-above' || action === 'insert-row-below') {
+      var atR = action === 'insert-row-above' ? sel.r1 : sel.r2 + 1;
+      var cntR = Math.max(1, sel.r2 - sel.r1 + 1);
+      var blanks = [];
+      for (var bi = 0; bi < cntR; bi++) blanks.push(new Array(cols).fill(''));
+      Array.prototype.splice.apply(rows, [atR, 0].concat(blanks));
+      var rOp = { type: 'insert-rows', sheet: sheet.name, index: atR, count: cntR };
+      state.sheetOps.push(rOp);
+      shiftSheetEditsAfterOp(sheet.name, rOp);
+      markDirty();
+      setSheetSelection({ type: 'row', r1: atR, r2: atR + cntR - 1, c1: 0, c2: Math.max(0, cols - 1), anchorR: atR, anchorC: 0 });
+      renderSheet();
+      toast('已插入 ' + cntR + ' 行');
+      return;
+    }
+    if (action === 'delete-rows') {
+      var delCntR = sel.r2 - sel.r1 + 1;
+      if (rows.length <= delCntR) { toast('至少保留 1 行'); return; }
+      rows.splice(sel.r1, delCntR);
+      var drOp = { type: 'delete-rows', sheet: sheet.name, index: sel.r1, count: delCntR };
+      state.sheetOps.push(drOp);
+      shiftSheetEditsAfterOp(sheet.name, drOp);
+      markDirty();
+      var nr = Math.min(sel.r1, rows.length - 1);
+      setSheetSelection({ type: 'cell', r1: nr, r2: nr, c1: sel.c1, c2: sel.c1, anchorR: nr, anchorC: sel.c1 });
+      renderSheet();
+      toast('已删除 ' + delCntR + ' 行');
+      return;
+    }
+    if (action === 'insert-col-left' || action === 'insert-col-right') {
+      var atC = action === 'insert-col-left' ? sel.c1 : sel.c2 + 1;
+      var cntC = Math.max(1, sel.c2 - sel.c1 + 1);
+      var blankCols = new Array(cntC).fill('');
+      for (var ri2 = 0; ri2 < rows.length; ri2++) {
+        while (rows[ri2].length < atC) rows[ri2].push('');
+        Array.prototype.splice.apply(rows[ri2], [atC, 0].concat(blankCols));
+      }
+      var cOp = { type: 'insert-cols', sheet: sheet.name, index: atC, count: cntC };
+      state.sheetOps.push(cOp);
+      shiftSheetEditsAfterOp(sheet.name, cOp);
+      markDirty();
+      setSheetSelection({ type: 'col', r1: 0, r2: Math.max(0, rows.length - 1), c1: atC, c2: atC + cntC - 1, anchorR: 0, anchorC: atC });
+      renderSheet();
+      toast('已插入 ' + cntC + ' 列');
+      return;
+    }
+    if (action === 'delete-cols') {
+      var delCntC = sel.c2 - sel.c1 + 1;
+      if (cols <= delCntC) { toast('至少保留 1 列'); return; }
+      for (var ri3 = 0; ri3 < rows.length; ri3++) {
+        if (rows[ri3].length > sel.c1) rows[ri3].splice(sel.c1, delCntC);
+      }
+      var dcOp = { type: 'delete-cols', sheet: sheet.name, index: sel.c1, count: delCntC };
+      state.sheetOps.push(dcOp);
+      shiftSheetEditsAfterOp(sheet.name, dcOp);
+      markDirty();
+      var nc = Math.max(0, Math.min(sel.c1, getSheetMaxCols(sheet) - 1));
+      setSheetSelection({ type: 'cell', r1: sel.r1, r2: sel.r1, c1: nc, c2: nc, anchorR: sel.r1, anchorC: nc });
+      renderSheet();
+      toast('已删除 ' + delCntC + ' 列');
+      return;
+    }
+    if (action === 'clear-cells') {
+      for (var cr = sel.r1; cr <= sel.r2; cr++) {
+        while (rows.length <= cr) rows.push([]);
+        for (var cc = sel.c1; cc <= sel.c2; cc++) {
+          if (String(rows[cr][cc] == null ? '' : rows[cr][cc]) !== '') {
+            rows[cr][cc] = '';
+            if (state.sheetFormulas && state.sheetFormulas[state.currentSheet]) {
+              delete state.sheetFormulas[state.currentSheet][cr + '_' + cc];
+            }
+            state.sheetEdits.set(sheet.name + '\0' + cr + '\0' + cc, { sheet: sheet.name, r: cr, c: cc, value: '' });
+          }
+        }
+      }
+      markDirty();
+      renderSheet();
+      return;
+    }
+  }
+  function openSheetFilterPopover(colIdx, anchorEl) {
+    if (state.sheetFilterPopCol === colIdx && $('#sheetFilterPop')) {
+      closeSheetFilterPop();
+      return;
+    }
+    closeSheetFilterPop();
+    var sheet = state.sheets && state.sheets[state.currentSheet];
+    if (!sheet) return;
+    state.sheetFilterPopCol = colIdx;
+    var startData = state.sheetHeaderRow ? 1 : 0;
+    var counts = new Map();
+    for (var r = startData; r < sheet.rows.length; r++) {
+      var v = String((sheet.rows[r] && sheet.rows[r][colIdx]) == null ? '' : sheet.rows[r][colIdx]);
+      counts.set(v, (counts.get(v) || 0) + 1);
+    }
+    var vals = Array.from(counts.keys()).sort(compareSheetVals).slice(0, 300);
+    var fmap = state.sheetFilters.get(String(state.currentSheet));
+    var activeSet = fmap && fmap.get(colIdx);
+
+    var pop = document.createElement('div');
+    pop.id = 'sheetFilterPop';
+    pop.className = 'sheet-filter-pop';
+    var rect = anchorEl ? anchorEl.getBoundingClientRect() : { left: 80, bottom: 110 };
+    pop.style.left = Math.max(8, Math.min(window.innerWidth - 246, rect.left)) + 'px';
+    pop.style.top = Math.min(window.innerHeight - 350, rect.bottom + 4) + 'px';
+    pop.innerHTML =
+      '<div class="sfp-row">' +
+        '<button type="button" class="sfp-btn" data-sfp="asc">↑ 升序</button>' +
+        '<button type="button" class="sfp-btn" data-sfp="desc">↓ 降序</button>' +
+      '</div>' +
+      '<input type="text" class="sfp-search" id="sfpSearch" placeholder="搜索 ' + colName(colIdx) + ' 列值…" autocomplete="off">' +
+      '<div class="sfp-row">' +
+        '<button type="button" class="sfp-btn" data-sfp="all">全选</button>' +
+        '<button type="button" class="sfp-btn" data-sfp="inv">反选</button>' +
+      '</div>' +
+      '<div class="sfp-list" id="sfpList">' +
+        vals.map(function (v) {
+          var checked = !activeSet || activeSet.has(v);
+          return '<label class="sfp-item" data-val="' + esc(v) + '">' +
+            '<input type="checkbox"' + (checked ? ' checked' : '') + ' value="' + esc(v) + '">' +
+            '<span>' + (v ? esc(v) : '(空白)') + '</span><span class="sfp-cnt">' + counts.get(v) + '</span></label>';
+        }).join('') +
+      '</div>' +
+      '<div class="sfp-row">' +
+        '<button type="button" class="sfp-btn" data-sfp="clear">清除此列</button>' +
+        '<button type="button" class="sfp-btn primary" data-sfp="apply">应用筛选</button>' +
+      '</div>';
+    document.body.appendChild(pop);
+    var sInput = $('#sfpSearch', pop);
+    if (sInput) {
+      sInput.addEventListener('input', function () {
+        var q = sInput.value.toLowerCase();
+        $$('.sfp-item', pop).forEach(function (lbl) {
+          var v = (lbl.getAttribute('data-val') || '').toLowerCase();
+          lbl.style.display = (!q || v.indexOf(q) >= 0) ? '' : 'none';
+        });
+      });
+      sInput.focus();
+    }
+    pop.addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-sfp]');
+      if (!btn) return;
+      var act = btn.getAttribute('data-sfp');
+      if (act === 'asc') { runSheetAction('sort-asc', { col: colIdx }); return; }
+      if (act === 'desc') { runSheetAction('sort-desc', { col: colIdx }); return; }
+      if (act === 'all') {
+        $$('.sfp-item input[type="checkbox"]', pop).forEach(function (cb) { if (cb.parentElement.style.display !== 'none') cb.checked = true; });
+        return;
+      }
+      if (act === 'inv') {
+        $$('.sfp-item input[type="checkbox"]', pop).forEach(function (cb) { if (cb.parentElement.style.display !== 'none') cb.checked = !cb.checked; });
+        return;
+      }
+      if (act === 'clear') {
+        var fm = state.sheetFilters.get(String(state.currentSheet));
+        if (fm) { fm.delete(colIdx); if (!fm.size) state.sheetFilters.delete(String(state.currentSheet)); }
+        closeSheetFilterPop();
+        renderSheet();
+        return;
+      }
+      if (act === 'apply') {
+        var chosen = new Set();
+        var totalCbs = 0;
+        $$('.sfp-item input[type="checkbox"]', pop).forEach(function (cb) {
+          totalCbs++;
+          if (cb.checked) chosen.add(cb.value);
+        });
+        var fm2 = getSheetFilterMap();
+        if (chosen.size >= totalCbs) {
+          fm2.delete(colIdx);
+          if (!fm2.size) state.sheetFilters.delete(String(state.currentSheet));
+        } else {
+          fm2.set(colIdx, chosen);
+        }
+        closeSheetFilterPop();
+        renderSheet();
+      }
+    });
+  }
   function renderSheet() {
     var doc = $('#doc');
     doc.classList.add('paper-mode');
-    doc.innerHTML = '<div class="paper sheet-wrap"><table class="sheet-table" id="sheetTable"></table><div id="sheetMore"></div></div>';
     var sheet = state.sheets && state.sheets[state.currentSheet];
     if (!sheet) return;
+    var editable = isEditable();
+    var fmap = state.sheetFilters.get(String(state.currentSheet));
+    var hasFilter = !!(fmap && fmap.size > 0);
+    var filteredIndices = getFilteredRowIndices(sheet);
     var totalRows = sheet.rows.length;
-    var shownRows = Math.min(totalRows, state.sheetRowLimit || 500);
-    var cols = 1;
-    for (var ri = 0; ri < totalRows; ri++) cols = Math.max(cols, (sheet.rows[ri] || []).length);
+    var matchedRows = filteredIndices.length;
+    var shownCount = Math.min(matchedRows, state.sheetRowLimit || 500);
+    var cols = getSheetMaxCols(sheet);
     var maxCols = Math.min(cols, state.sheetColLimit || 80);
-    var html = '<thead><tr><th class="rownum"></th>';
-    for (var c = 0; c < maxCols; c++) html += '<th>' + colName(c) + '</th>';
+
+    var tbHtml =
+      '<div class="sheet-toolbar" id="sheetToolbar">' +
+        '<div class="sheet-tb-row">' +
+          '<span class="sheet-addr" id="sheetAddr">A1</span>' +
+          '<span class="sheet-fx-label">fx</span>' +
+          '<input type="text" class="sheet-fx-input" id="sheetFormulaInput"' + (editable ? '' : ' readonly') + ' placeholder="选中单元格内容 / 公式（Enter 确认）" autocomplete="off" spellcheck="false">' +
+          '<span class="sheet-stats" id="sheetStats"></span>' +
+        '</div>' +
+        '<div class="sheet-tb-row">' +
+          (editable ? (
+            '<button type="button" class="sheet-tb-btn" data-sheet-act="insert-row-above">＋ 上插行</button>' +
+            '<button type="button" class="sheet-tb-btn" data-sheet-act="insert-row-below">＋ 下插行</button>' +
+            '<button type="button" class="sheet-tb-btn danger" data-sheet-act="delete-rows">删行</button>' +
+            '<span class="sheet-tb-sep"></span>' +
+            '<button type="button" class="sheet-tb-btn" data-sheet-act="insert-col-left">＋ 左插列</button>' +
+            '<button type="button" class="sheet-tb-btn" data-sheet-act="insert-col-right">＋ 右插列</button>' +
+            '<button type="button" class="sheet-tb-btn danger" data-sheet-act="delete-cols">删列</button>' +
+            '<span class="sheet-tb-sep"></span>'
+          ) : '') +
+          '<button type="button" class="sheet-tb-btn" data-sheet-act="sort-asc">↑ 升序</button>' +
+          '<button type="button" class="sheet-tb-btn" data-sheet-act="sort-desc">↓ 降序</button>' +
+          '<button type="button" class="sheet-tb-btn' + (hasFilter ? ' active' : '') + '" data-sheet-act="open-filter">▾ 筛选列</button>' +
+          (hasFilter ? '<button type="button" class="sheet-tb-btn danger" data-sheet-act="clear-filters">清除筛选 (' + matchedRows + '/' + totalRows + ')</button>' : '') +
+          '<label class="sheet-tb-chk"><input type="checkbox" id="sheetHeaderChk"' + (state.sheetHeaderRow ? ' checked' : '') + '> 首行表头</label>' +
+          '<span class="sheet-tb-sep"></span>' +
+          '<button type="button" class="sheet-tb-btn" data-sheet-act="copy">复制选区</button>' +
+        '</div>' +
+      '</div>';
+
+    doc.innerHTML = '<div class="paper sheet-wrap">' + tbHtml + '<table class="sheet-table" id="sheetTable"></table><div id="sheetMore"></div></div>';
+    var html = '<thead><tr><th class="rownum sheet-all" title="点击全选">◢</th>';
+    for (var c = 0; c < maxCols; c++) {
+      var colFiltered = !!(fmap && fmap.has(c));
+      html += '<th data-col="' + c + '"><div class="col-hdr"><span>' + colName(c) + '</span>' +
+        '<button type="button" class="col-flt-btn' + (colFiltered ? ' filtered' : '') + '" data-col-filter="' + c + '" title="排序 / 筛选 ' + colName(c) + ' 列">▾</button></div></th>';
+    }
     html += '</tr></thead><tbody>';
     var sheetLinks = (state.sheetLinks && state.sheetLinks[state.currentSheet]) || {};
     var sheetFormulas = (state.sheetFormulas && state.sheetFormulas[state.currentSheet]) || {};
-    for (var r = 0; r < shownRows; r++) {
+    for (var vi = 0; vi < shownCount; vi++) {
+      var r = filteredIndices[vi];
       var row = sheet.rows[r] || [];
-      html += '<tr><td class="rownum">' + (r + 1) + '</td>';
+      html += '<tr data-row="' + r + '"><td class="rownum" data-row="' + r + '">' + (r + 1) + '</td>';
       for (var c2 = 0; c2 < maxCols; c2++) {
         var val = row[c2] || '';
         html += '<td>' + buildSheetCellHtml(r, c2, val, sheetLinks, sheetFormulas) + '</td>';
@@ -1348,16 +2004,62 @@
     html += '</tbody>';
     $('#sheetTable', doc).innerHTML = html;
     var more = $('#sheetMore', doc);
-    if ((totalRows > shownRows || cols > maxCols) && more) {
+    if ((matchedRows > shownCount || cols > maxCols) && more) {
       var btns = [];
-      if (totalRows > shownRows) {
-        btns.push('<button type="button" class="find-action" id="sheetLoadMore">加载更多行（已显示 ' + shownRows + ' / ' + totalRows + ' 行）</button>');
+      if (matchedRows > shownCount) {
+        btns.push('<button type="button" class="find-action" id="sheetLoadMore">加载更多行（已显示 ' + shownCount + ' / ' + matchedRows + ' 行）</button>');
       }
       if (cols > maxCols) {
         btns.push('<button type="button" class="find-action" id="sheetLoadMoreCols">加载更多列（已显示 ' + maxCols + ' / ' + cols + ' 列）</button>');
       }
       more.innerHTML = '<div style="padding:12px;text-align:center;display:flex;gap:8px;justify-content:center">' + btns.join('') + '</div>';
     }
+
+    var fxInput = $('#sheetFormulaInput', doc);
+    if (fxInput && editable) {
+      fxInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          var s = normalizeSheetSel(sheet);
+          var nv = fxInput.value;
+          while (sheet.rows.length <= s.anchorR) sheet.rows.push([]);
+          sheet.rows[s.anchorR][s.anchorC] = nv;
+          var key = s.anchorR + '_' + s.anchorC;
+          if (nv.charAt(0) === '=' && nv.length > 1) sheetFormulas[key] = nv;
+          else delete sheetFormulas[key];
+          state.sheetEdits.set(sheet.name + '\0' + s.anchorR + '\0' + s.anchorC, {
+            sheet: sheet.name, r: s.anchorR, c: s.anchorC, value: nv
+          });
+          markDirty();
+          var cellEl = $('#sheetTable .cell[data-r="' + s.anchorR + '"][data-c="' + s.anchorC + '"]');
+          if (cellEl) {
+            var holder = document.createElement('div');
+            holder.innerHTML = buildSheetCellHtml(s.anchorR, s.anchorC, nv, sheetLinks, sheetFormulas);
+            cellEl.replaceWith(holder.firstChild);
+          }
+          fxInput.blur();
+          updateSheetSelectionUI();
+        } else if (e.key === 'Escape') {
+          fxInput.blur();
+          updateSheetSelectionUI();
+        }
+      });
+    }
+    var hdrChk = $('#sheetHeaderChk', doc);
+    if (hdrChk) {
+      hdrChk.addEventListener('change', function () {
+        state.sheetHeaderRow = !!hdrChk.checked;
+        renderSheet();
+      });
+    }
+    var sheetTb = $('#sheetToolbar', doc);
+    var sheetWrapEl = $('.sheet-wrap', doc);
+    if (sheetTb && sheetWrapEl) {
+      requestAnimationFrame(function () {
+        sheetWrapEl.style.setProperty('--sheet-tb-h', sheetTb.offsetHeight + 'px');
+      });
+    }
+    updateSheetSelectionUI();
   }
   function inlineEditCell(el) {
     var r = +el.getAttribute('data-r'), c = +el.getAttribute('data-c');
@@ -1397,6 +2099,7 @@
       var holder = document.createElement('div');
       holder.innerHTML = buildSheetCellHtml(r, c, nextVal, sheetLinks, sheetFormulas);
       ta.replaceWith(holder.firstChild);
+      updateSheetSelectionUI();
     };
     ta.addEventListener('blur', commit, { once: true });
     ta.addEventListener('keydown', function (e) {
@@ -1407,13 +2110,22 @@
   function renderSheetBar() {
     var bar = $('#sheetbar');
     var sheets = state.sheets || [];
-    if (sheets.length < 2) {
+    var isXlsxEditable = isEditable() && state.meta && /\.xlsx$/i.test(state.meta.name || '');
+    if (sheets.length < 2 && !isXlsxEditable) {
       bar.classList.add('hidden'); $('#stage').classList.remove('with-sheet');
       return;
     }
-    bar.innerHTML = sheets.map(function (s, i) {
-      return '<button class="sheet-tab' + (i === state.currentSheet ? ' active' : '') + '" data-sheet="' + i + '">' + esc(s.name) + '</button>';
+    var html = sheets.map(function (s, i) {
+      var active = i === state.currentSheet;
+      return '<button type="button" class="sheet-tab' + (active ? ' active' : '') + '" data-sheet="' + i + '" title="' + (isXlsxEditable ? '双击重命名工作表' : esc(s.name)) + '">' + esc(s.name) + '</button>' +
+        (isXlsxEditable && active && sheets.length > 1
+          ? '<button type="button" class="sheet-tab-del" data-sheet-del="' + i + '" title="删除当前工作表">×</button>'
+          : '');
     }).join('');
+    if (isXlsxEditable) {
+      html += '<button type="button" class="sheet-tab-add" id="sheetAddBtn" title="新建工作表">＋</button>';
+    }
+    bar.innerHTML = html;
     bar.classList.remove('hidden');
     $('#stage').classList.add('with-sheet');
   }
@@ -1534,12 +2246,35 @@
     var el = e.target;
     if (el.hasAttribute && el.hasAttribute('data-block-id')) {
       state.edits.set(el.getAttribute('data-block-id'), el.textContent); markDirty();
+    } else if (el.hasAttribute && el.hasAttribute('data-ppt-op-idx')) {
+      var opI = +el.getAttribute('data-ppt-op-idx');
+      var opF = el.getAttribute('data-ppt-op-field') || 'text';
+      var opObj = state.pptOps[opI];
+      if (opObj) {
+        opObj[opF] = el.textContent;
+        if (opF === 'title') {
+          var card = el.closest('.slide-card');
+          var tEl = card && $('.slide-title', card);
+          if (tEl) tEl.textContent = el.textContent;
+          var si = card ? +card.getAttribute('data-slide-index') : -1;
+          if (si >= 0 && state.parse && state.parse.slides && state.parse.slides[si]) {
+            state.parse.slides[si].title = el.textContent;
+          }
+        }
+        markDirty();
+      }
     } else if (el.hasAttribute && el.hasAttribute('data-item-id')) {
-      state.edits.set(el.getAttribute('data-item-id'), el.textContent); markDirty();
+      var itemId = el.getAttribute('data-item-id');
+      if (itemId) state.edits.set(itemId, el.textContent);
+      markDirty();
     } else if (el.hasAttribute && el.hasAttribute('data-notes-id')) {
       state.noteEdits.set(+el.getAttribute('data-slide-index'), el.textContent); markDirty();
     } else if (el.id === 'mdSource' || el.id === 'htmlSource' || el.id === 'codeSource') {
       state.content = applyTextEol(el.value); markDirty();
+      if (state.findTerm && $('#findbar') && !$('#findbar').classList.contains('hidden')) {
+        var pos = el.selectionStart || 0;
+        runFind(state.findTerm, pos);
+      }
     }
   }
 
@@ -1552,15 +2287,28 @@
       var payload = { edits: Array.from(state.edits, function (kv) { return { id: kv[0], text: kv[1] }; }) };
       if (kind === 'pptx') {
         payload.noteEdits = Array.from(state.noteEdits, function (kv) { return { slideIndex: kv[0], text: kv[1] }; });
+        var ops = state.pptOps.slice();
+        if (state.pptOrderChanged && state.parse && Array.isArray(state.parse.slides)) {
+          ops.push({
+            type: 'reorder-slides',
+            order: state.parse.slides.map(function (s) { return s._clientRef || s.index; })
+          });
+        }
+        if (ops.length) payload.ops = ops;
       }
       return payload;
     }
-    if (kind === 'sheet') return { edits: Array.from(state.sheetEdits.values()) };
+    if (kind === 'sheet') {
+      var sp = { edits: Array.from(state.sheetEdits.values()) };
+      if (state.sheetOps && state.sheetOps.length) sp.ops = state.sheetOps.slice();
+      return sp;
+    }
     return { content: state.content };
   }
   async function doSave(force) {
     if (!state.meta || !state.dirty) return;
     var kind = state.parse.kind;
+    var hadPptOps = kind === 'pptx' && (state.pptOps.length > 0 || state.pptOrderChanged);
     try {
       var r = await apiPost('/api/file/save', {
         path: state.path, baseMtimeMs: state.baseMtimeMs, force: !!force,
@@ -1569,7 +2317,20 @@
       state.baseMtimeMs = r.mtimeMs;
       state.dirty = false;
       state.edits.clear(); state.noteEdits.clear(); state.sheetEdits.clear();
+      state.sheetOps = [];
+      state.pptOps = []; state.pptOrderChanged = false;
       state.baseContent = state.content;
+      if (hadPptOps) {
+        try {
+          var freshPpt = await apiGet('/api/file/parse?path=' + encodeURIComponent(state.path), 10000);
+          if (freshPpt && Array.isArray(freshPpt.slides)) {
+            state.parse = freshPpt;
+            renderPptx();
+            if (state.mode === 'edit') enterEdit();
+            buildDrawer();
+          }
+        } catch (e) { /* keep current view */ }
+      }
       if (kind === 'sheet') {
         try {
           var fresh = await apiGet('/api/file/parse?path=' + encodeURIComponent(state.path), 10000);
@@ -1868,11 +2629,25 @@
   // ------------------------------------------------------------------
   // left edge drawer
   // ------------------------------------------------------------------
+  function reflowForStageResize() {
+    if (!state.parse) return;
+    if (state.parse.kind === 'docx' && state.variant !== 'office-pdf') {
+      fitDocxPages($('.docx-body'), true);
+    } else if (state.parse.kind === 'image' && !state.sourceMode) {
+      applyImageTransform();
+    }
+  }
+  function scheduleDrawerReflow() {
+    requestAnimationFrame(reflowForStageResize);
+    clearTimeout(state._drawerReflowTimer);
+    state._drawerReflowTimer = setTimeout(reflowForStageResize, 240);
+  }
   function buildDrawer() {
-    var d = $('#drawer'), h = $('#drawerHandle');
+    var d = $('#drawer'), h = $('#drawerHandle'), st = $('#stage');
     if (!state.outline.length) {
       d.classList.add('hidden'); d.classList.remove('open');
       h.classList.add('hidden'); h.classList.remove('show');
+      if (st) st.classList.remove('drawer-open');
       state.drawerOpen = false;
       return;
     }
@@ -1882,7 +2657,9 @@
       else if (state.parse.kind === 'pptx') title = '幻灯片缩略图';
       else title = '文档大纲';
     }
-    var html = '<div class="drawer-head">' + esc(title) + '</div><div class="drawer-list">';
+    var html = '<div class="drawer-head"><span>' + esc(title) + '</span>' +
+      '<button type="button" class="drawer-close" id="drawerClose" title="收起大纲 (Ctrl+O)" aria-label="收起大纲">×</button></div>' +
+      '<div class="drawer-list">';
     state.outline.forEach(function (it, i) {
       if (it.kind === 'ppt') {
         html += '<button class="drawer-item thumb" data-outline-i="' + i + '">' +
@@ -1897,23 +2674,37 @@
     d.innerHTML = html;
     d.classList.remove('hidden');
     h.classList.remove('hidden');
+    d.classList.toggle('open', !!state.drawerOpen);
+    h.classList.toggle('show', !!state.drawerOpen);
+    if (st) st.classList.toggle('drawer-open', !!state.drawerOpen);
+    if (state.drawerOpen) scheduleDrawerReflow();
   }
   function toggleDrawer() {
-    var d = $('#drawer'), h = $('#drawerHandle');
+    var d = $('#drawer'), h = $('#drawerHandle'), st = $('#stage');
     if (!state.outline.length) return;
     state.drawerOpen = !state.drawerOpen;
     d.classList.toggle('open', state.drawerOpen);
     h.classList.toggle('show', state.drawerOpen);
+    if (st) st.classList.toggle('drawer-open', state.drawerOpen);
+    scheduleDrawerReflow();
   }
   function closeDrawer() {
+    var wasOpen = state.drawerOpen;
     state.drawerOpen = false;
     $('#drawer').classList.remove('open');
     $('#drawerHandle').classList.remove('show');
+    var st = $('#stage');
+    if (st) st.classList.remove('drawer-open');
+    if (wasOpen) scheduleDrawerReflow();
   }
   function drawerJump(i) {
     var it = state.outline[i];
     if (!it) return;
-    closeDrawer();
+    $$('#drawer .drawer-item.active').forEach(function (el) { el.classList.remove('active'); });
+    var activeBtn = $('#drawer [data-outline-i="' + i + '"]');
+    if (activeBtn) activeBtn.classList.add('active');
+    var st = $('#stage');
+    if (st && st.clientWidth < 460) closeDrawer();
     pushNavHistory();
     if (it.kind === 'ppt') {
       jumpToSlide(it.index);
@@ -2795,29 +3586,50 @@
     if (meta.kind === 'url') {
       var targetUrl = String(meta.target || '').trim();
       if (/^https?:\/\//i.test(targetUrl)) {
+        var inIframe = false;
+        var sameOriginParent = false;
         try {
-          var s = window.sidecar;
-          if (s && s.ui && typeof s.ui.toggleAuxPane === 'function' && window.parent && window.parent !== window) {
-            s.ui.toggleAuxPane({ tabType: 'browserView', uri: targetUrl });
-            toast('已在内置浏览器打开链接');
-            return;
-          }
-        } catch (e) { /* fall back below */ }
-        try {
-          if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.openExternal === 'function') {
-            window.sidecar.ui.openExternal(targetUrl);
-            toast('已打开链接');
-            return;
-          }
-          window.open(targetUrl, '_blank', 'noopener,noreferrer');
-          toast('已打开链接');
-          return;
-        } catch (e2) { /* fall back to backend open-url */ }
+          inIframe = !!(window.parent && window.parent !== window);
+          if (inIframe) sameOriginParent = window.parent.location.origin === window.location.origin;
+        } catch (e0) {
+          inIframe = true;
+          sameOriginParent = false;
+        }
+        // Only use sidecar host bridge when actually hosted in Antigravity's cross-origin sidecar shell
+        // (not when embedded in a same-origin local iframe like /verify, where preload.js still exists
+        // but parent is just an ordinary web page that won't handle sidecar IPC).
+        var hasRealSidecarHost = inIframe && !sameOriginParent && !!(window.sidecar && window.sidecar.ui);
+        if (hasRealSidecarHost) {
+          try {
+            if (typeof window.sidecar.ui.toggleAuxPane === 'function') {
+              window.sidecar.ui.toggleAuxPane({ tabType: 'browserView', uri: targetUrl });
+              toast('已在内置浏览器打开链接');
+              return;
+            }
+          } catch (e) { /* fall back below */ }
+          try {
+            if (typeof window.sidecar.ui.openExternal === 'function') {
+              window.sidecar.ui.openExternal(targetUrl);
+              toast('已打开链接');
+              return;
+            }
+          } catch (e2) { /* fall back below */ }
+        }
+        if (!inIframe) {
+          try {
+            var opened = window.open(targetUrl, '_blank');
+            if (opened) {
+              try { opened.opener = null; } catch (e4) { /* ignore */ }
+              toast('已打开链接');
+              return;
+            }
+          } catch (e5) { /* fall back to backend open-url */ }
+        }
       }
-      toast('正在打开链接…');
+      toast('正在用系统浏览器打开链接…');
       try {
         await apiPost('/api/open-url', { url: targetUrl });
-        toast('已打开链接');
+        toast('已用系统浏览器打开链接');
       } catch (err) {
         toast('打开链接失败：' + ((err && err.message) || '未知错误'));
       }
@@ -3501,6 +4313,10 @@
       try { CSS.highlights.delete('quickdoc-find'); } catch (e) { /* ignore */ }
       try { CSS.highlights.delete('quickdoc-find-active'); } catch (e) { /* ignore */ }
     }
+    $$('.source-backdrop-inner').forEach(function (el) { el.innerHTML = ''; });
+    $$('#sheetTable .cell.cell-find-hit, #sheetTable .cell.cell-find-active').forEach(function (el) {
+      el.classList.remove('cell-find-hit', 'cell-find-active');
+    });
   }
   function refreshActiveFind() {
     var fb = $('#findbar');
@@ -3687,24 +4503,31 @@
     return false;
   }
   function rebuildSheetVisibleHighlights() {
-    if (!window.CSS || !CSS.highlights || !window.Highlight) return;
-    try {
-      var hl = new Highlight();
-      state.findMatches.forEach(function (m) {
-        if (m.kind !== 'sheet') return;
-        m.range = null;
-        var cellEl = $('#sheetTable .cell[data-r="' + m.r + '"][data-c="' + m.c + '"]');
-        var tn = cellEl && cellEl.firstChild;
-        if (tn && tn.nodeType === 3 && m.end <= tn.nodeValue.length) {
+    $$('#sheetTable .cell.cell-find-hit, #sheetTable .cell.cell-find-active').forEach(function (el) {
+      el.classList.remove('cell-find-hit', 'cell-find-active');
+    });
+    var useCssHl = !!(window.CSS && CSS.highlights && window.Highlight);
+    var hl = useCssHl ? new Highlight() : null;
+    state.findMatches.forEach(function (m) {
+      if (m.kind !== 'sheet') return;
+      m.range = null;
+      var cellEl = $('#sheetTable .cell[data-r="' + m.r + '"][data-c="' + m.c + '"]');
+      if (!cellEl) return;
+      cellEl.classList.add('cell-find-hit');
+      var tn = cellEl.firstChild;
+      if (useCssHl && tn && tn.nodeType === 3 && m.end <= tn.nodeValue.length) {
+        try {
           var rng = document.createRange();
           rng.setStart(tn, m.start);
           rng.setEnd(tn, m.end);
           m.range = rng;
           hl.add(rng);
-        }
-      });
-      CSS.highlights.set('quickdoc-find', hl);
-    } catch (e) { /* ignore */ }
+        } catch (e) { /* ignore */ }
+      }
+    });
+    if (useCssHl && hl) {
+      try { CSS.highlights.set('quickdoc-find', hl); } catch (e) { /* ignore */ }
+    }
   }
   function runFind(term, preferOffset) {
     state.findTerm = term;
@@ -3909,7 +4732,7 @@
       targetLeft = Math.max(0, sc.scrollLeft + (rect.left - scRect.left) - sc.clientWidth * 0.35);
     }
     try {
-      sc.scrollTo({ top: targetTop, left: targetLeft, behavior: 'smooth' });
+      sc.scrollTo({ top: targetTop, left: targetLeft, behavior: 'auto' });
     } catch (e) {
       sc.scrollTop = targetTop;
       sc.scrollLeft = targetLeft;
@@ -3954,7 +4777,9 @@
         rebuildSheetVisibleHighlights();
       }
       var cellEl = $('#sheetTable .cell[data-r="' + m.r + '"][data-c="' + m.c + '"]');
+      $$('#sheetTable .cell.cell-find-active').forEach(function (el) { el.classList.remove('cell-find-active'); });
       if (cellEl) {
+        cellEl.classList.add('cell-find-active');
         scrollRangeIntoScrollView(m.range, cellEl);
         if (m.range && window.CSS && CSS.highlights && window.Highlight) {
           try {
@@ -3974,6 +4799,7 @@
         var prevFocus = document.activeElement;
         m.ta.setSelectionRange(m.start, m.end);
         scrollTextareaToOffset(m.ta, m.start);
+        renderTextareaFindBackdrop(m.ta, state.findMatches, state.findIndex);
         if (!keepInputFocus) m.ta.focus();
         else if (prevFocus && prevFocus.focus) prevFocus.focus();
       } catch (e) { /* ignore */ }
@@ -4321,7 +5147,8 @@
       if (t.closest('#tbFwd')) { navGoForward(); return; }
       if (t.closest('#tbFile')) { e.stopPropagation(); closeMenus(); toggleFileMenu(); return; }
       if (t.closest('#btnPreview')) {
-        if (t.closest('.caret')) {
+        var canVary = !!(state.parse && VARIED_KINDS[state.parse.kind]);
+        if (t.closest('.caret') || (canVary && state.mode === 'preview' && !state.sourceMode)) {
           e.stopPropagation();
           $('#tbFileMenu').classList.add('hidden');
           toggleVariantMenu();
@@ -4386,9 +5213,9 @@
       if (t.closest('#quoteClear')) { clearQuoteItems(); return; }
       if (t.closest('#quoteSend')) { sendQuotesToChat(); return; }
       if (t.closest('#drawerHandle')) { toggleDrawer(); return; }
+      if (t.closest('#drawerClose')) { closeDrawer(); return; }
       var di = t.closest('[data-outline-i]');
       if (di) { drawerJump(+di.getAttribute('data-outline-i')); return; }
-      if (state.drawerOpen && !t.closest('#drawer')) closeDrawer();
 
       var nt = t.closest('[data-notes-toggle]');
       if (nt) {
@@ -4400,11 +5227,84 @@
         }
         return;
       }
+      var pptAct = t.closest('[data-ppt-act]');
+      if (pptAct) { runPptAction(pptAct.getAttribute('data-ppt-act')); return; }
+      var pptCardAct = t.closest('[data-ppt-card-act]');
+      if (pptCardAct) { runPptAction(pptCardAct.getAttribute('data-ppt-card-act'), +pptCardAct.getAttribute('data-slide-pos')); return; }
+      var pptDelItem = t.closest('[data-ppt-del-item]');
+      if (pptDelItem) {
+        var delId = pptDelItem.getAttribute('data-ppt-del-item');
+        var sPos = +pptDelItem.getAttribute('data-slide-pos');
+        var iPos = +pptDelItem.getAttribute('data-item-pos');
+        if (delId && state.parse && state.parse.slides && state.parse.slides[sPos]) {
+          state.pptOps.push({ type: 'delete-item', id: delId });
+          state.parse.slides[sPos].items.splice(iPos, 1);
+          markDirty();
+          renderPptx();
+        }
+        return;
+      }
+      var slideCard = t.closest('.slide-card[data-slide-index]');
+      if (slideCard && state.parse && state.parse.kind === 'pptx') {
+        setActivePptSlide(+slideCard.getAttribute('data-slide-index'));
+      }
       var st = t.closest('[data-sheet]');
       if (st) {
         state.currentSheet = +st.getAttribute('data-sheet');
+        state.sheetSel = null;
+        closeSheetFilterPop();
         renderSheet(); renderSheetBar(); return;
       }
+      if (t.closest('#sheetAddBtn') && state.sheets) {
+        var idxN = state.sheets.length + 1;
+        var baseN = 'Sheet' + idxN;
+        while (state.sheets.some(function (x) { return x.name === baseN; })) baseN = 'Sheet' + (++idxN);
+        state.sheets.push({ name: baseN, rows: [['', '', ''], ['', '', '']] });
+        state.sheetLinks.push({});
+        state.sheetFormulas.push({});
+        state.sheetOps.push({ type: 'add-sheet', name: baseN });
+        state.currentSheet = state.sheets.length - 1;
+        state.sheetSel = null;
+        markDirty();
+        renderSheet(); renderSheetBar();
+        toast('已新建工作表 ' + baseN);
+        return;
+      }
+      var stDel = t.closest('[data-sheet-del]');
+      if (stDel && state.sheets && state.sheets.length > 1) {
+        var delSi = +stDel.getAttribute('data-sheet-del');
+        var delName = state.sheets[delSi] && state.sheets[delSi].name;
+        if (delName) {
+          state.sheetOps.push({ type: 'delete-sheet', name: delName });
+          state.sheets.splice(delSi, 1);
+          state.sheetLinks.splice(delSi, 1);
+          state.sheetFormulas.splice(delSi, 1);
+          state.currentSheet = Math.max(0, Math.min(state.currentSheet, state.sheets.length - 1));
+          state.sheetSel = null;
+          markDirty();
+          renderSheet(); renderSheetBar();
+          toast('已删除工作表 ' + delName);
+        }
+        return;
+      }
+      var sheetAct = t.closest('[data-sheet-act]');
+      if (sheetAct) {
+        var actName = sheetAct.getAttribute('data-sheet-act');
+        if (actName === 'open-filter') {
+          var s0 = state.sheets && state.sheets[state.currentSheet];
+          var curS = s0 ? normalizeSheetSel(s0) : { anchorC: 0 };
+          openSheetFilterPopover(curS.anchorC, sheetAct);
+        } else {
+          runSheetAction(actName);
+        }
+        return;
+      }
+      var colFlt = t.closest('[data-col-filter]');
+      if (colFlt) {
+        openSheetFilterPopover(+colFlt.getAttribute('data-col-filter'), colFlt);
+        return;
+      }
+      if (!t.closest('#sheetFilterPop') && $('#sheetFilterPop')) closeSheetFilterPop();
       if (t.closest('[data-open]')) { openFile(t.closest('[data-open]').getAttribute('data-open')); return; }
       if (t.closest('#pathOpen')) { doPathOpen(); return; }
       if (t.closest('#findClose')) { closeFind(); return; }
@@ -4447,7 +5347,13 @@
       var sel = window.getSelection();
       if (sel && !sel.isCollapsed && (sel.toString() || '').trim()) return;
       // Strict Ctrl+Click (Cmd+Click on macOS) for ALL jumps to prevent accidental triggers & preserve editing
-      if (!(e.ctrlKey || e.metaKey)) return;
+      if (!(e.ctrlKey || e.metaKey)) {
+        if (state.mode !== 'edit') {
+          var isMac = /mac/i.test(navigator.platform || '');
+          toast('按住 ' + (isMac ? 'Cmd' : 'Ctrl') + ' + 点击可跳转链接');
+        }
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       executeJump(jumpEl);
@@ -4491,6 +5397,82 @@
       positionLinkTip(e.clientX, e.clientY);
     });
     $('#doc').addEventListener('mouseleave', hideLinkTip);
+    $('#sheetbar').addEventListener('dblclick', function (e) {
+      var tab = e.target.closest('.sheet-tab[data-sheet]');
+      if (!tab || !isEditable() || !state.meta || !/\.xlsx$/i.test(state.meta.name || '')) return;
+      var si = +tab.getAttribute('data-sheet');
+      var cur = state.sheets && state.sheets[si];
+      if (!cur) return;
+      var nextName = window.prompt('重命名工作表：', cur.name);
+      if (!nextName) return;
+      nextName = nextName.trim().slice(0, 31).replace(/[\\/*?:[\]]/g, '_');
+      if (!nextName || nextName === cur.name) return;
+      if (state.sheets.some(function (x, i) { return i !== si && x.name === nextName; })) {
+        toast('已存在同名工作表'); return;
+      }
+      state.sheetOps.push({ type: 'rename-sheet', from: cur.name, to: nextName });
+      cur.name = nextName;
+      markDirty();
+      renderSheetBar();
+      toast('已重命名为 ' + nextName);
+    });
+    $('#doc').addEventListener('mousedown', function (e) {
+      if (e.button !== 0 || !state.parse || state.parse.kind !== 'sheet') return;
+      var sheet = state.sheets && state.sheets[state.currentSheet];
+      if (!sheet) return;
+      if (e.target.closest('[data-col-filter]') || e.target.closest('.sheet-toolbar') || e.target.closest('textarea,input')) return;
+      var rows = sheet.rows || [];
+      var maxR = Math.max(0, rows.length - 1);
+      var maxC = Math.max(0, getSheetMaxCols(sheet) - 1);
+      var allTh = e.target.closest('#sheetTable th.sheet-all');
+      if (allTh) {
+        setSheetSelection({ type: 'all', r1: 0, r2: maxR, c1: 0, c2: maxC, anchorR: 0, anchorC: 0 });
+        return;
+      }
+      var colTh = e.target.closest('#sheetTable thead th[data-col]');
+      if (colTh) {
+        var col = +colTh.getAttribute('data-col');
+        if (e.shiftKey && state.sheetSel) {
+          setSheetSelection({ type: 'col', r1: 0, r2: maxR, c1: state.sheetSel.anchorC, c2: col, anchorR: 0, anchorC: state.sheetSel.anchorC });
+        } else {
+          setSheetSelection({ type: 'col', r1: 0, r2: maxR, c1: col, c2: col, anchorR: 0, anchorC: col });
+        }
+        return;
+      }
+      var rowTd = e.target.closest('#sheetTable td.rownum[data-row]');
+      if (rowTd) {
+        var row = +rowTd.getAttribute('data-row');
+        if (e.shiftKey && state.sheetSel) {
+          setSheetSelection({ type: 'row', r1: state.sheetSel.anchorR, r2: row, c1: 0, c2: maxC, anchorR: state.sheetSel.anchorR, anchorC: 0 });
+        } else {
+          setSheetSelection({ type: 'row', r1: row, r2: row, c1: 0, c2: maxC, anchorR: row, anchorC: 0 });
+        }
+        return;
+      }
+      var cellEl = e.target.closest('#sheetTable .cell[data-r][data-c]');
+      if (cellEl) {
+        var r = +cellEl.getAttribute('data-r'), c = +cellEl.getAttribute('data-c');
+        if (e.shiftKey && state.sheetSel) {
+          setSheetSelection({ type: 'cell', r1: state.sheetSel.anchorR, r2: r, c1: state.sheetSel.anchorC, c2: c, anchorR: state.sheetSel.anchorR, anchorC: state.sheetSel.anchorC });
+        } else {
+          setSheetSelection({ type: 'cell', r1: r, r2: r, c1: c, c2: c, anchorR: r, anchorC: c });
+          state.sheetDragging = true;
+        }
+      }
+    });
+    $('#doc').addEventListener('mouseover', function (e) {
+      if (!state.sheetDragging || !state.sheetSel || !state.parse || state.parse.kind !== 'sheet') return;
+      var cellEl = e.target.closest('#sheetTable .cell[data-r][data-c]');
+      if (!cellEl) return;
+      var r = +cellEl.getAttribute('data-r'), c = +cellEl.getAttribute('data-c');
+      setSheetSelection({
+        type: 'cell',
+        r1: state.sheetSel.anchorR, r2: r,
+        c1: state.sheetSel.anchorC, c2: c,
+        anchorR: state.sheetSel.anchorR, anchorC: state.sheetSel.anchorC
+      });
+    });
+    document.addEventListener('mouseup', function () { state.sheetDragging = false; });
     $('#doc').addEventListener('dblclick', onDocDblClick);
     $('#doc').addEventListener('input', onDocInput);
     $('#findInput').addEventListener('input', function () { runFind(this.value); });
@@ -4525,12 +5507,54 @@
         if (e.key === 'ArrowRight') { e.preventDefault(); navGoForward(); return; }
       }
       if (!mod && e.key === 'Escape') {
+        if ($('#sheetFilterPop')) { closeSheetFilterPop(); return; }
         if (!$('#switcher').classList.contains('hidden')) { closeSwitcher(); return; }
         if (!$('#findbar').classList.contains('hidden')) { closeFind(); return; }
         if (state.drawerOpen) { closeDrawer(); return; }
         if (state.mode === 'edit') { exitEdit(); return; }
         hideQuote(); closeMenus();
         return;
+      }
+      // Spreadsheet keyboard navigation, Enter edit, Delete clear, Ctrl+C copy
+      if (state.parse && state.parse.kind === 'sheet' && state.sheets && state.sheets[state.currentSheet]) {
+        var ae = document.activeElement;
+        var inInput = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable);
+        if (!inInput) {
+          if (mod && e.key.toLowerCase() === 'c' && !(window.getSelection && window.getSelection().toString())) {
+            e.preventDefault();
+            runSheetAction('copy');
+            return;
+          }
+          if (!mod && (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Tab')) {
+            e.preventDefault();
+            var curSheet = state.sheets[state.currentSheet];
+            var curS = normalizeSheetSel(curSheet);
+            var dr = e.key === 'ArrowUp' ? -1 : (e.key === 'ArrowDown' ? 1 : 0);
+            var dc = (e.key === 'ArrowLeft' || (e.key === 'Tab' && e.shiftKey)) ? -1 : ((e.key === 'ArrowRight' || (e.key === 'Tab' && !e.shiftKey)) ? 1 : 0);
+            var maxR = Math.max(0, curSheet.rows.length - 1);
+            var maxC = Math.max(0, getSheetMaxCols(curSheet) - 1);
+            var nr = Math.max(0, Math.min(maxR, (e.shiftKey ? curS.r2 : curS.anchorR) + dr));
+            var nc = Math.max(0, Math.min(maxC, (e.shiftKey ? curS.c2 : curS.anchorC) + dc));
+            if (e.shiftKey && e.key !== 'Tab') {
+              setSheetSelection({ type: 'cell', r1: curS.anchorR, r2: nr, c1: curS.anchorC, c2: nc, anchorR: curS.anchorR, anchorC: curS.anchorC });
+            } else {
+              setSheetSelection({ type: 'cell', r1: nr, r2: nr, c1: nc, c2: nc, anchorR: nr, anchorC: nc });
+            }
+            var targetCell = $('#sheetTable .cell[data-r="' + nr + '"][data-c="' + nc + '"]');
+            if (targetCell) targetCell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            return;
+          }
+          if (!mod && e.key === 'Enter' && isEditable()) {
+            var sNow = normalizeSheetSel(state.sheets[state.currentSheet]);
+            var activeCell = $('#sheetTable .cell[data-r="' + sNow.anchorR + '"][data-c="' + sNow.anchorC + '"]');
+            if (activeCell) { e.preventDefault(); inlineEditCell(activeCell); return; }
+          }
+          if (!mod && (e.key === 'Delete' || e.key === 'Backspace') && isEditable()) {
+            e.preventDefault();
+            runSheetAction('clear-cells');
+            return;
+          }
+        }
       }
       if (!mod) return;
       var k = e.key.toLowerCase();

@@ -1076,10 +1076,11 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
           originalBuffer,
           payload.edits || [],
           payload.noteEdits || [],
+          payload.ops || [],
         ));
       } else if (info.kind === 'sheet') {
-        const sheetInput = Array.isArray(payload.edits)
-          ? { edits: payload.edits, sheets: payload.sheets }
+        const sheetInput = (Array.isArray(payload.edits) || Array.isArray(payload.ops))
+          ? { edits: payload.edits || [], ops: payload.ops || [], sheets: payload.sheets }
           : (payload.sheets || []);
         ({ buffer: outputBuffer, diff } = await patchSheet(
           originalBuffer,
