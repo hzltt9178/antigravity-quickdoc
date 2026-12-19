@@ -3571,6 +3571,7 @@
     }
     var cellEl = $('#sheetTable .cell[data-r="' + row + '"][data-c="' + col + '"]');
     if (cellEl) {
+      setSheetSelection({ type: 'cell', r1: row, r2: row, c1: col, c2: col, anchorR: row, anchorC: col });
       scrollAndFlash(cellEl, 'center');
       return true;
     }
@@ -4779,6 +4780,7 @@
       var cellEl = $('#sheetTable .cell[data-r="' + m.r + '"][data-c="' + m.c + '"]');
       $$('#sheetTable .cell.cell-find-active').forEach(function (el) { el.classList.remove('cell-find-active'); });
       if (cellEl) {
+        setSheetSelection({ type: 'cell', r1: m.r, r2: m.r, c1: m.c, c2: m.c, anchorR: m.r, anchorC: m.c });
         cellEl.classList.add('cell-find-active');
         scrollRangeIntoScrollView(m.range, cellEl);
         if (m.range && window.CSS && CSS.highlights && window.Highlight) {

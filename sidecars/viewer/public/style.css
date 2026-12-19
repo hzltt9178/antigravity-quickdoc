@@ -397,9 +397,9 @@ button{cursor:pointer}
 .edge-zone{position:absolute;left:0;top:0;bottom:0;width:16px;z-index:29;pointer-events:auto}
 .stage.drawer-open .edge-zone{pointer-events:none}
 .drawer-handle{
-  position:absolute;left:0;top:50%;transform:translateY(-50%);width:26px;height:66px;
-  display:flex;align-items:center;justify-content:center;gap:2px;padding:0 4px 0 3px;
-  font-size:15px;font-weight:700;color:var(--fg);
+  position:absolute;left:0;top:50%;transform:translateY(-50%);width:18px;height:64px;
+  display:flex;align-items:center;justify-content:center;padding:0;
+  color:var(--fg);
   background:var(--bar);border:1px solid var(--border);border-left:3px solid var(--accent);
   border-radius:0 10px 10px 0;box-shadow:3px 2px 12px rgba(0,0,0,.16);
   opacity:.96;z-index:33;user-select:none;
@@ -412,31 +412,24 @@ button{cursor:pointer}
   box-shadow:3px 2px 14px rgba(0,0,0,.45);
 }
 .drawer-handle .dh-bar{
-  width:3px;height:18px;border-radius:2px;background:var(--accent);opacity:.85;
+  width:3px;height:20px;border-radius:2px;background:var(--accent);opacity:.9;
   transition:background .16s ease, height .22s cubic-bezier(.22,1.4,.36,1);
-}
-.drawer-handle .dh-arrow{
-  display:inline-block;line-height:1;transition:transform .22s cubic-bezier(.22,1.4,.36,1);
 }
 .edge-zone:hover + .drawer-handle,
 .drawer-handle:hover{
-  width:36px;opacity:1;
+  width:26px;opacity:1;
   transform:translateY(-50%) translateX(3px) scale(1.04);
   background:var(--accent);color:var(--accent-fg);border-color:var(--accent);
   box-shadow:5px 4px 18px rgba(47,111,235,.35);
 }
 .edge-zone:hover + .drawer-handle .dh-bar,
-.drawer-handle:hover .dh-bar{background:var(--accent-fg);height:22px}
-.edge-zone:hover + .drawer-handle .dh-arrow,
-.drawer-handle:hover .dh-arrow{transform:translateX(2px)}
+.drawer-handle:hover .dh-bar{background:var(--accent-fg);height:26px}
 .stage.drawer-open .drawer-handle{
   left:var(--drawer-w);border-left-width:1px;border-left-color:var(--border);
 }
-.stage.drawer-open .drawer-handle .dh-arrow{transform:rotate(180deg)}
 .stage.drawer-open .drawer-handle:hover{
   transform:translateY(-50%) translateX(2px) scale(1.03);
 }
-.stage.drawer-open .drawer-handle:hover .dh-arrow{transform:rotate(180deg) translateX(2px)}
 .drawer{
   position:absolute;left:0;top:0;bottom:0;width:var(--drawer-w);z-index:32;overflow:auto;
   background:var(--bar);border-right:1px solid var(--border);box-shadow:4px 0 16px rgba(0,0,0,.10);
