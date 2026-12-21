@@ -4,13 +4,16 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/) 语义化版本规范。
 
-## [Unreleased]
+## [1.3.1] - 2026-12-21
 
 ### Added
 - **新版本更新提示与一键安装**：
   - Sidecar 服务端自动检查 GitHub Releases 最新正式 SemVer 版本（启动后异步检测 + 每 6 小时静默缓存，忽略 draft/pre-release，离线与网络异常完全静默不阻塞主功能）。
   - 在 QuickDoc 面板顶栏右侧提供克制的更新提示胶囊（小圆点 + `新版本 vX.Y.Z`），支持展开查看更新日志摘要、「立即安装」、「稍后提醒」（24 小时）与「忽略此版本」，以及空状态页手动「检查更新」。
   - 一键安装支持流式下载 `antigravity-quickdoc.tar.gz`（适配 384MB 内存上限）、校验 `SHA256SUMS.txt` / GitHub 资产 SHA-256 摘要、纯 Node 流式安全解压（零符号链接、防路径穿越）、运行期动态推导插件安装目录并保留用户数据/配置、失败自动回滚至旧版，以及安装后一键触发 Sidecar 重启生效。
+
+### Changed
+- **文档与头图改版**：重构中英文 `README.md` / `README.en.md`，新增 1400×600 `assets/banner.svg` 头图、徽章与中英切换导航；新增英文更新日志 `CHANGELOG.en.md` 并与中文版互链；补充更新提示、关闭环境变量 `QUICKDOC_UPDATE_CHECK=0` 与 FAQ 说明。
 
 ---
 
