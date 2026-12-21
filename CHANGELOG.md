@@ -1,5 +1,7 @@
 # Changelog
 
+**简体中文** · [English](./CHANGELOG.en.md)
+
 本项目遵循 [Semantic Versioning](https://semver.org/) 语义化版本规范。
 
 ## [1.3.0] - 2026-12-19

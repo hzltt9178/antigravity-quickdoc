@@ -238,5 +238,5 @@ npm test        # 运行冒烟测试
 
 ## 📝 更新日志与许可
 
-- 版本历史见 [CHANGELOG.md](./CHANGELOG.md)。
+- 版本历史见 [CHANGELOG.md](./CHANGELOG.md)（[English](./CHANGELOG.en.md)）。
 - 基于 [MIT License](./LICENSE) 开源。

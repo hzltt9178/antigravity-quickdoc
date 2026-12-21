@@ -16,7 +16,7 @@
 <p>
   <a href="./README.md">简体中文</a> · <b>English</b> ·
   <a href="https://github.com/hzltt9178/antigravity-quickdoc/releases/latest">Download</a> ·
-  <a href="./CHANGELOG.md">Changelog</a> ·
+  <a href="./CHANGELOG.en.md">Changelog</a> ·
   <a href="https://github.com/hzltt9178/antigravity-quickdoc/issues">Issues</a>
 </p>
 
@@ -238,5 +238,5 @@ Bug reports and suggestions are welcome in [Issues](https://github.com/hzltt9178
 
 ## 📝 Changelog and license
 
-- Release history: [CHANGELOG.md](./CHANGELOG.md) (written in Chinese).
+- Release history: [CHANGELOG.en.md](./CHANGELOG.en.md) (the original [Chinese changelog](./CHANGELOG.md) is the source of truth).
 - Released under the [MIT License](./LICENSE).
