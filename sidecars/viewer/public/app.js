@@ -48,7 +48,9 @@
     findReplaceOpen: false, findCaseSensitive: false,
     quoteText: '', quoteLockUntil: 0, quotes: [], quoteNextId: 1, quoteSending: false,
     switchItems: [], switchIndex: 0,
-    mdPrefix: '', mdBlocks: null, theme: 'light', mediaQuery: null, zoomTimer: 0
+    mdPrefix: '', mdBlocks: null, theme: 'light', mediaQuery: null, zoomTimer: 0,
+    updateStatus: null, updatePanelOpen: false, updatePollTimer: 0, updateCheckPollCount: 0,
+    updateChecking: false, updateRestarting: false, updateRestartHint: '', lastUpdateFetchAt: 0
   };
 
   var EDITABLE_KINDS = { docx: 1, pptx: 1, sheet: 1, markdown: 1, html: 1, code: 1 };
@@ -331,6 +333,7 @@
   function closeMenus() {
     $('#tbVariantMenu').classList.add('hidden');
     $('#tbFileMenu').classList.add('hidden');
+    closeUpdatePanel();
   }
   function toggleVariantMenu() {
     var m = $('#tbVariantMenu');
@@ -358,6 +361,333 @@
   }
 
   // ------------------------------------------------------------------
+  // update notifier & one-click updater
+  // ------------------------------------------------------------------
+  function formatUpdateBytes(bytes) {
+    var n = Number(bytes) || 0;
+    if (n <= 0) return '';
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    if (n >= 1024) return Math.round(n / 1024) + ' KB';
+    return n + ' B';
+  }
+  function formatUpdateDate(iso) {
+    if (!iso || typeof iso !== 'string') return '';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    var y = d.getFullYear();
+    var m = String(d.getMonth() + 1).padStart(2, '0');
+    var day = String(d.getDate()).padStart(2, '0');
+    return y + '-' + m + '-' + day;
+  }
+  function formatReleaseNotesHtml(raw) {
+    var text = typeof raw === 'string' ? raw.trim() : '';
+    if (!text) return '<div class="upd-notes-empty">暂无更新日志摘要</div>';
+    var lines = text.split(/\r?\n/);
+    var out = [];
+    var maxLines = 28;
+    for (var i = 0; i < lines.length && out.length < maxLines; i++) {
+      var line = lines[i].trim();
+      if (!line || /^---+$/.test(line)) continue;
+      // Strip simple inline markdown emphasis for clean plain-text summary
+      var clean = line.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+      if (/^#{1,4}\s+/.test(clean)) {
+        out.push('<div class="upd-notes-h">' + esc(clean.replace(/^#{1,4}\s+/, '')) + '</div>');
+      } else if (/^[-*•]\s+/.test(clean)) {
+        out.push('<div class="upd-notes-li">' + esc(clean.replace(/^[-*•]\s+/, '')) + '</div>');
+      } else {
+        out.push('<div class="upd-notes-p">' + esc(clean) + '</div>');
+      }
+    }
+    if (lines.length > maxLines) out.push('<div class="upd-notes-empty">… 更多内容请查看 GitHub Release</div>');
+    return out.length ? out.join('') : '<div class="upd-notes-empty">暂无更新日志摘要</div>';
+  }
+  function isUpdateBusy(st) {
+    var p = st && st.installState ? st.installState.phase : 'idle';
+    return p === 'downloading' || p === 'verifying' || p === 'extracting' || p === 'installing';
+  }
+  function closeUpdatePanel() {
+    state.updatePanelOpen = false;
+    var p = $('#tbUpdatePanel');
+    if (p) p.classList.add('hidden');
+  }
+  function renderEmptyFoot() {
+    var foot = $('#emptyFoot');
+    if (!foot) return;
+    var ver = (state.updateStatus && state.updateStatus.currentVersion) || (state.info && state.info.version) || '';
+    var parts = [];
+    if (ver) parts.push('<span>QuickDoc v' + esc(ver) + '</span>');
+    parts.push('<button type="button" id="emptyCheckUpdate"' + (state.updateChecking ? ' disabled' : '') + '>' +
+      (state.updateChecking ? '正在检查更新…' : '检查更新') + '</button>');
+    foot.innerHTML = parts.join('<span>·</span>');
+  }
+  function renderUpdateBadge() {
+    var slot = $('#tbUpdateSlot');
+    if (!slot) return;
+    var st = state.updateStatus;
+    if (!st) { slot.innerHTML = ''; return; }
+    var inst = st.installState || {};
+    var phase = inst.phase || 'idle';
+    var busy = isUpdateBusy(st);
+    var installed = phase === 'installed' || !!st.pendingRestart;
+    var hasErr = phase === 'error' && !!st.hasUpdate;
+
+    if (!busy && !installed && !hasErr && !st.shouldNotify) {
+      slot.innerHTML = '';
+      return;
+    }
+
+    var cls = 'tb-update-btn';
+    var label = '';
+    var title = '';
+    if (busy) {
+      cls += ' busy';
+      label = phase === 'downloading' && inst.progress > 0 ? ('更新中 ' + inst.progress + '%') : '更新中…';
+      title = inst.message || '正在安装更新';
+    } else if (installed) {
+      cls += ' ready';
+      var iv = inst.installedVersion || st.installedVersion || st.latestVersion;
+      label = iv ? ('重启生效 v' + iv) : '重启生效';
+      title = '新版本已安装，点击重启 QuickDoc 生效';
+    } else if (hasErr) {
+      cls += ' err';
+      label = '更新失败';
+      title = inst.error || '更新安装失败，点击查看详情';
+    } else {
+      label = '新版本 v' + st.latestVersion;
+      title = 'QuickDoc v' + st.latestVersion + ' 已发布，点击查看更新日志并安装';
+    }
+
+    slot.innerHTML = '<button type="button" id="tbUpdateBtn" class="' + cls + '" title="' + esc(title) + '">' +
+      '<span class="tb-update-dot" aria-hidden="true"></span>' +
+      '<span class="tb-update-label">' + esc(label) + '</span></button>';
+  }
+  function renderUpdatePanel() {
+    var panel = $('#tbUpdatePanel');
+    if (!panel) return;
+    var st = state.updateStatus;
+    if (!state.updatePanelOpen || !st) {
+      panel.classList.add('hidden');
+      return;
+    }
+    var inst = st.installState || {};
+    var phase = inst.phase || 'idle';
+    var busy = isUpdateBusy(st);
+    var installed = phase === 'installed' || !!st.pendingRestart;
+    var targetVer = inst.installedVersion || st.latestVersion || st.installedVersion || '';
+    var titleText = installed ? '更新已安装' : '发现新版本';
+    var metaParts = [];
+    var pubDate = formatUpdateDate(st.publishedAt);
+    if (pubDate) metaParts.push('发布于 ' + pubDate);
+    var sizeStr = formatUpdateBytes(st.tarballSize);
+    if (sizeStr) metaParts.push(sizeStr);
+
+    var html = [];
+    html.push('<div class="upd-head">' +
+      '<span class="upd-title">' + esc(titleText) + '</span>' +
+      (targetVer ? '<span class="upd-ver">v' + esc(st.currentVersion || '') + ' → v' + esc(targetVer) + '</span>' : '') +
+      '<button type="button" id="updClose" class="upd-close" title="关闭">×</button>' +
+      '</div>');
+
+    if (metaParts.length) {
+      html.push('<div class="upd-meta">' + metaParts.map(function (m) { return '<span>' + esc(m) + '</span>'; }).join('<span>·</span>') + '</div>');
+    }
+
+    html.push('<div class="upd-notes">' + formatReleaseNotesHtml(st.releaseNotes) + '</div>');
+
+    if (busy) {
+      var pct = phase === 'downloading' ? Math.max(8, Number(inst.progress) || 0)
+        : (phase === 'verifying' ? 88 : (phase === 'extracting' ? 94 : 98));
+      html.push('<div class="upd-progress-wrap">' +
+        '<div class="upd-progress-bar"><div class="upd-progress-fill" style="width:' + pct + '%"></div></div>' +
+        '<div class="upd-status-text">' + esc(inst.message || '正在更新…') + '</div></div>');
+    } else if (state.updateRestarting) {
+      html.push('<div class="upd-status-text ok">正在重启 QuickDoc 服务并重新加载…</div>');
+    } else if (state.updateRestartHint) {
+      html.push('<div class="upd-status-text ok">' + esc(state.updateRestartHint) + '</div>');
+    } else if (installed) {
+      html.push('<div class="upd-status-text ok">v' + esc(targetVer) + ' 已安装完成，重启 QuickDoc 即可生效（用户配置与历史记录已完整保留）。</div>');
+    } else if (phase === 'error' && inst.error) {
+      html.push('<div class="upd-status-text err">' + esc(inst.error) +
+        (inst.rolledBack ? '（已自动回滚至 v' + esc(st.currentVersion || '') + '）' : '') + '</div>');
+    }
+
+    var actions = [];
+    if (installed) {
+      actions.push('<button type="button" id="updRestart" class="upd-btn-primary"' + (state.updateRestarting ? ' disabled' : '') + '>' +
+        (state.updateRestarting ? '正在重启…' : '立即重启生效') + '</button>');
+      actions.push('<button type="button" id="updCloseLater" class="upd-btn-ghost">稍后手动重启</button>');
+    } else if (busy) {
+      actions.push('<button type="button" class="upd-btn-primary" disabled>正在安装…</button>');
+    } else {
+      actions.push('<button type="button" id="updInstall" class="upd-btn-primary">' + (phase === 'error' ? '重试安装' : '立即安装') + '</button>');
+      actions.push('<button type="button" id="updRemind" class="upd-btn-ghost">稍后提醒</button>');
+      actions.push('<button type="button" id="updDismiss" class="upd-btn-ghost">忽略此版本</button>');
+    }
+    if (st.htmlUrl) {
+      actions.push('<button type="button" id="updOpenRelease" class="upd-btn-link" data-release-url="' + esc(st.htmlUrl) + '" title="在浏览器查看完整 Release">Release ↗</button>');
+    }
+    html.push('<div class="upd-actions">' + actions.join('') + '</div>');
+
+    panel.innerHTML = html.join('');
+    panel.classList.remove('hidden');
+  }
+  function stopUpdatePoll() {
+    if (state.updatePollTimer) {
+      clearTimeout(state.updatePollTimer);
+      state.updatePollTimer = 0;
+    }
+  }
+  function startUpdatePoll(delayMs) {
+    stopUpdatePoll();
+    state.updatePollTimer = setTimeout(async function () {
+      state.updatePollTimer = 0;
+      await fetchUpdateStatus();
+    }, delayMs || 450);
+  }
+  function applyUpdateStatus(st) {
+    if (!st || typeof st !== 'object') return;
+    state.updateStatus = st;
+    state.lastUpdateFetchAt = Date.now();
+    renderUpdateBadge();
+    renderEmptyFoot();
+    if (state.updatePanelOpen) renderUpdatePanel();
+    if (isUpdateBusy(st)) {
+      state.updateCheckPollCount = 0;
+      startUpdatePoll(450);
+    } else if (st.checking && state.updateCheckPollCount < 8) {
+      state.updateCheckPollCount += 1;
+      startUpdatePoll(1500);
+    } else {
+      state.updateCheckPollCount = 0;
+      stopUpdatePoll();
+    }
+  }
+  async function fetchUpdateStatus() {
+    try {
+      var st = await apiGet('/api/update/status', 8000);
+      applyUpdateStatus(st);
+    } catch (e) { /* silent failure, never block main viewer */ }
+  }
+  async function triggerCheckUpdate(manual) {
+    if (state.updateChecking) return;
+    state.updateChecking = true;
+    renderEmptyFoot();
+    try {
+      var st = await apiPost('/api/update/check', {});
+      applyUpdateStatus(st);
+      if (manual) {
+        if (st.pendingRestart || (st.installState && st.installState.phase === 'installed')) {
+          state.updatePanelOpen = true;
+          renderUpdatePanel();
+        } else if (st.hasUpdate) {
+          state.updatePanelOpen = true;
+          renderUpdatePanel();
+        } else if (st.checkOk === false) {
+          toast('检查更新失败，请检查网络后重试');
+        } else {
+          toast('当前已是最新版本 v' + (st.currentVersion || ''));
+        }
+      }
+    } catch (err) {
+      if (manual) toast('检查更新失败：' + ((err && err.message) || '网络异常'));
+    } finally {
+      state.updateChecking = false;
+      renderEmptyFoot();
+    }
+  }
+  async function triggerInstallUpdate() {
+    state.updateRestartHint = '';
+    try {
+      var res = await apiPost('/api/update/install', {});
+      if (res && res.status) applyUpdateStatus(res.status);
+      state.updatePanelOpen = true;
+      renderUpdatePanel();
+      startUpdatePoll();
+    } catch (err) {
+      toast('启动安装失败：' + ((err && err.message) || '未知错误'));
+      await fetchUpdateStatus();
+    }
+  }
+  async function triggerDismissUpdate() {
+    var ver = state.updateStatus && state.updateStatus.latestVersion;
+    if (!ver) return;
+    try {
+      var st = await apiPost('/api/update/dismiss', { version: ver });
+      closeUpdatePanel();
+      applyUpdateStatus(st);
+      toast('已忽略 v' + ver + '（后续更新版本仍会提醒）');
+    } catch (err) {
+      toast('操作失败：' + ((err && err.message) || '未知错误'));
+    }
+  }
+  async function triggerRemindLater() {
+    var ver = state.updateStatus && state.updateStatus.latestVersion;
+    try {
+      var st = await apiPost('/api/update/remind-later', { version: ver || '', hours: 24 });
+      closeUpdatePanel();
+      applyUpdateStatus(st);
+      toast('已设为 24 小时后再次提醒');
+    } catch (err) {
+      toast('操作失败：' + ((err && err.message) || '未知错误'));
+    }
+  }
+  async function openReleasePage(targetUrl) {
+    if (!targetUrl) return;
+    try {
+      var inIframe = false, sameOriginParent = false;
+      try {
+        inIframe = window.parent && window.parent !== window;
+        if (inIframe) sameOriginParent = window.parent.location.origin === window.location.origin;
+      } catch (e0) {
+        inIframe = true; sameOriginParent = false;
+      }
+      var hasRealSidecarHost = inIframe && !sameOriginParent && !!(window.sidecar && window.sidecar.ui);
+      if (hasRealSidecarHost && typeof window.sidecar.ui.toggleAuxPane === 'function') {
+        window.sidecar.ui.toggleAuxPane({ tabType: 'browserView', uri: targetUrl });
+        toast('已在内置浏览器打开 Release 页面');
+        return;
+      }
+    } catch (e) { /* fall back to backend open-url */ }
+    try {
+      await apiPost('/api/open-url', { url: targetUrl });
+      toast('已用浏览器打开 Release 页面');
+    } catch (err) {
+      toast('打开链接失败：' + ((err && err.message) || '未知错误'));
+    }
+  }
+  async function triggerRestartAfterUpdate() {
+    if (state.updateRestarting) return;
+    var expectedVer = (state.updateStatus && (state.updateStatus.installedVersion || state.updateStatus.latestVersion)) || '';
+    var oldVer = (state.updateStatus && state.updateStatus.currentVersion) || '';
+    state.updateRestarting = true;
+    state.updateRestartHint = '';
+    renderUpdatePanel();
+    try {
+      await apiPost('/api/update/restart', {});
+    } catch (err) {
+      // Server may close connection quickly when exiting
+    }
+    var deadline = Date.now() + 10000;
+    async function waitForRestart() {
+      if (Date.now() > deadline) {
+        state.updateRestarting = false;
+        state.updateRestartHint = '新版本' + (expectedVer ? ' v' + expectedVer : '') + ' 已安装完成，请重新打开 QuickDoc 面板或重启 Antigravity 生效。';
+        renderUpdatePanel();
+        return;
+      }
+      try {
+        var info = await apiGet('/api/info', 2000);
+        if (info && info.version && info.version !== oldVer) {
+          location.reload();
+          return;
+        }
+      } catch (e) { /* server still restarting */ }
+      setTimeout(waitForRestart, 600);
+    }
+    setTimeout(waitForRestart, 700);
+  }
+
+  // ------------------------------------------------------------------
   // file lifecycle
   // ------------------------------------------------------------------
   function showEmpty() {
@@ -372,6 +702,7 @@
     $('#stage').classList.remove('with-sheet');
     renderTopBar();
     renderRecent();
+    renderEmptyFoot();
   }
   function showLoading() {
     $('#empty').classList.add('hidden');
@@ -5128,8 +5459,10 @@
       var t = e.target;
       // menus / outside
       var inVariant = t.closest('#tbVariantMenu'), inFile = t.closest('#tbFileMenu');
+      var inUpdate = t.closest('#tbUpdatePanel'), onUpdateBtn = t.closest('#tbUpdateBtn');
       if (!inVariant) $('#tbVariantMenu').classList.add('hidden');
       if (!inFile) $('#tbFileMenu').classList.add('hidden');
+      if (!inUpdate && !onUpdateBtn) closeUpdatePanel();
       if (inVariant) {
         var v = t.closest('[data-variant]');
         if (v) {
@@ -5144,6 +5477,25 @@
         if (t.closest('#fileMenuSwitch')) { closeMenus(); openSwitcher(); }
         return;
       }
+      if (onUpdateBtn) {
+        e.stopPropagation();
+        $('#tbVariantMenu').classList.add('hidden');
+        $('#tbFileMenu').classList.add('hidden');
+        state.updatePanelOpen = !state.updatePanelOpen;
+        renderUpdatePanel();
+        return;
+      }
+      if (inUpdate) {
+        if (t.closest('#updClose') || t.closest('#updCloseLater')) { closeUpdatePanel(); return; }
+        if (t.closest('#updInstall')) { triggerInstallUpdate(); return; }
+        if (t.closest('#updRemind')) { triggerRemindLater(); return; }
+        if (t.closest('#updDismiss')) { triggerDismissUpdate(); return; }
+        if (t.closest('#updRestart')) { triggerRestartAfterUpdate(); return; }
+        var relBtn = t.closest('#updOpenRelease');
+        if (relBtn) { openReleasePage(relBtn.getAttribute('data-release-url')); return; }
+        return;
+      }
+      if (t.closest('#emptyCheckUpdate')) { triggerCheckUpdate(true); return; }
 
       if (t.closest('#tbBack')) { navGoBack(); return; }
       if (t.closest('#tbFwd')) { navGoForward(); return; }
@@ -5509,6 +5861,7 @@
         if (e.key === 'ArrowRight') { e.preventDefault(); navGoForward(); return; }
       }
       if (!mod && e.key === 'Escape') {
+        if (state.updatePanelOpen) { closeUpdatePanel(); return; }
         if ($('#sheetFilterPop')) { closeSheetFilterPop(); return; }
         if (!$('#switcher').classList.contains('hidden')) { closeSwitcher(); return; }
         if (!$('#findbar').classList.contains('hidden')) { closeFind(); return; }
@@ -5749,11 +6102,14 @@
       var hp = extractInitialPath();
       if (hp && hp !== state.path) openFile(hp);
     });
-    window.addEventListener('pagehide', stopFileWatch);
-    window.addEventListener('beforeunload', stopFileWatch);
+    window.addEventListener('pagehide', function () { stopFileWatch(); stopUpdatePoll(); });
+    window.addEventListener('beforeunload', function () { stopFileWatch(); stopUpdatePoll(); });
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) clearTimeout(state.watchTimer), state.watchTimer = 0;
-      else wakeFileWatch();
+      else {
+        wakeFileWatch();
+        if (Date.now() - state.lastUpdateFetchAt > 30 * 60 * 1000) fetchUpdateStatus();
+      }
     });
     window.addEventListener('focus', wakeFileWatch);
     if (typeof ResizeObserver === 'function') {
@@ -5815,9 +6171,10 @@
       apiGet('/api/info', 10000).then(function (info) {
         state.info = info || {};
         state.recent = (state.info.recentFiles || []).slice(0, 8);
-        if (!state.path) renderRecent();
+        if (!state.path) { renderRecent(); renderEmptyFoot(); }
       }).catch(function () { state.info = {}; });
     }
+    fetchUpdateStatus();
   }
   boot();
 })();

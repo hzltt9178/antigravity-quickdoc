@@ -6,7 +6,7 @@
   "description": "Minimal cross-project document viewer & lossless editor sidecar for Antigravity 2.0",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node test/smoke.test.mjs"
+    "test": "node test/smoke.test.mjs && node test/updater.test.mjs"
   },
   "dependencies": {
     "docx-preview": "^0.3.3",

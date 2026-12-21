@@ -13,8 +13,10 @@ import { detectCapabilities, convertToPdf } from './lib/office-com.mjs';
 import { parseDocx, patchDocx } from './lib/docx-editor.mjs';
 import { parsePptx, patchPptx } from './lib/pptx-editor.mjs';
 import { parseSheet, patchSheet, isSheetEditable } from './lib/sheet-editor.mjs';
+import { createUpdateManager } from './lib/updater.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_DIR = path.resolve(ROOT, '..', '..');
 const PORT = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || 0);
 const TOKEN = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
 const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR
@@ -23,6 +25,11 @@ const RECENT_FILE = path.join(DATA_DIR, 'recent.json');
 const DROP_DIR = path.join(os.tmpdir(), 'quickdoc-drops');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const updater = createUpdateManager({
+  pluginDir: PLUGIN_DIR,
+  dataDir: DATA_DIR,
+});
 
 let recentFiles = [];
 try {
@@ -853,11 +860,108 @@ async function handleApi(req, res, url) {
   if (route === '/api/info' && req.method === 'GET') {
     const capabilities = await detectCapabilities();
     ok(res, {
+      version: updater.getCurrentVersion(),
       hasWordCom: capabilities.hasWordCom,
       hasPptCom: capabilities.hasPptCom,
       hasAgentApi: isAgentApiAvailable(),
       recentFiles,
     });
+    return;
+  }
+
+  // ---------- Update notifier & one-click updater ----------
+  if (route === '/api/update/status' && req.method === 'GET') {
+    updater.maybeTriggerBackgroundCheck();
+    ok(res, updater.getStatus());
+    return;
+  }
+
+  if (route === '/api/update/check' && req.method === 'POST') {
+    const result = await updater.checkForUpdates({ force: true });
+    ok(res, { ...result.status, checkOk: result.ok, checkError: result.error || '' });
+    return;
+  }
+
+  if (route === '/api/update/dismiss' && req.method === 'POST') {
+    let body = {};
+    try {
+      const raw = await readBody(req, 16 * 1024);
+      if (raw && raw.trim()) body = JSON.parse(raw);
+    } catch (error) {
+      fail(res, 400, 'BAD_REQUEST', String(error && error.message ? error.message : error));
+      return;
+    }
+    const result = updater.dismissVersion(body && body.version);
+    if (!result.ok) {
+      fail(res, 400, 'INVALID_VERSION', result.error || '无效的版本号');
+      return;
+    }
+    ok(res, result.status);
+    return;
+  }
+
+  if (route === '/api/update/remind-later' && req.method === 'POST') {
+    let body = {};
+    try {
+      const raw = await readBody(req, 16 * 1024);
+      if (raw && raw.trim()) body = JSON.parse(raw);
+    } catch (error) {
+      fail(res, 400, 'BAD_REQUEST', String(error && error.message ? error.message : error));
+      return;
+    }
+    const hours = Number(body && body.hours);
+    const durationMs = Number.isFinite(hours) && hours > 0 ? hours * 60 * 60 * 1000 : undefined;
+    const result = updater.remindLater(body && body.version, durationMs);
+    ok(res, result.status);
+    return;
+  }
+
+  if (route === '/api/update/install' && req.method === 'POST') {
+    let body = {};
+    try {
+      const raw = await readBody(req, 16 * 1024);
+      if (raw && raw.trim()) body = JSON.parse(raw);
+    } catch (error) {
+      fail(res, 400, 'BAD_REQUEST', String(error && error.message ? error.message : error));
+      return;
+    }
+    const started = updater.startInstall();
+    if (!started.ok && started.alreadyRunning) {
+      fail(res, 409, 'ALREADY_INSTALLING', '正在安装更新，请稍候', { status: started.status });
+      return;
+    }
+    if (body && body.sync === true) {
+      const done = await started.promise;
+      if (!done.ok) {
+        fail(res, 500, done.code || 'INSTALL_FAILED', done.error || '更新安装失败', {
+          rolledBack: Boolean(done.rolledBack),
+          status: done.status,
+        });
+        return;
+      }
+      ok(res, done);
+      return;
+    }
+    ok(res, { started: true, status: started.status });
+    return;
+  }
+
+  if (route === '/api/update/restart' && req.method === 'POST') {
+    const st = updater.getStatus();
+    if (!st.pendingRestart && st.installState.phase !== 'installed') {
+      fail(res, 409, 'NO_PENDING_UPDATE', '当前没有待重启生效的新版本');
+      return;
+    }
+    ok(res, { restarting: true, installedVersion: st.installedVersion });
+    updater.stopScheduler();
+    setTimeout(() => {
+      try {
+        server.close(() => process.exit(0));
+      } catch {
+        process.exit(0);
+      }
+      setTimeout(() => process.exit(0), 600).unref();
+    }, 200).unref();
     return;
   }
 
@@ -1473,4 +1577,6 @@ server.listen(PORT, '127.0.0.1', () => {
   process.stdout.write(`READY http://127.0.0.1:${port}\n`);
   // Warm Office COM registry probe asynchronously in background
   detectCapabilities().catch(() => {});
+  // Start non-blocking background update check (fails silently when offline)
+  updater.startScheduler();
 });

@@ -26,6 +26,7 @@ async function startServer() {
         ANTIGRAVITY_LS_ADDRESS: '',
         ANTIGRAVITY_CSRF_TOKEN: '',
         ANTIGRAVITY_AGENTAPI_EXE: '',
+        QUICKDOC_UPDATE_CHECK: '0',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
