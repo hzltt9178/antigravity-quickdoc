@@ -210,7 +210,7 @@ macOS 上把 `Ctrl` 换成 `⌘`。
 <details>
 <summary><b>QuickDoc 会联网吗？怎么关掉更新检查？</b></summary>
 
-文档的预览和编辑完全在本机完成。唯一的联网行为是检查和下载新版本，只访问 GitHub（`api.github.com` 及其下载域名）。想关掉自动检查，给 QuickDoc 服务设置环境变量 `QUICKDOC_UPDATE_CHECK=0`，例如写进 `sidecars/viewer/sidecar.json` 的 `env` 字段，然后重启 Antigravity。
+文档的预览和编辑完全在本机完成。唯一的联网行为是检查和下载新版本，只访问 GitHub（`api.github.com` 及其下载域名）。想关掉自动检查，给 QuickDoc 服务设置环境变量 `QUICKDOC_UPDATE_CHECK=0`，例如写进 `sidecars/viewer/sidecar.json` 的 `env` 字段，然后重启 Antigravity。该文件属于插件本体，升级插件后会被覆盖，需要重新添加。
 
 </details>
 

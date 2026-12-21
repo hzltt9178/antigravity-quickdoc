@@ -210,7 +210,7 @@ Yes, within about a second. If you have unsaved edits in QuickDoc, the optimisti
 <details>
 <summary><b>Does QuickDoc go online? How do I turn off update checks?</b></summary>
 
-Previewing and editing happen entirely on your machine. The only network use is checking for and downloading new versions, and it only talks to GitHub (`api.github.com` and its download hosts). To turn off the automatic check, set the environment variable `QUICKDOC_UPDATE_CHECK=0` for the QuickDoc server, for example in the `env` field of `sidecars/viewer/sidecar.json`, then restart Antigravity.
+Previewing and editing happen entirely on your machine. The only network use is checking for and downloading new versions, and it only talks to GitHub (`api.github.com` and its download hosts). To turn off the automatic check, set the environment variable `QUICKDOC_UPDATE_CHECK=0` for the QuickDoc server, for example in the `env` field of `sidecars/viewer/sidecar.json`, then restart Antigravity. That file ships with the plugin and is overwritten when you upgrade, so add the setting again afterwards.
 
 </details>
 
