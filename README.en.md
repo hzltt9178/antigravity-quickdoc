@@ -51,7 +51,8 @@
 | 📑 | **Outline and thumbnail drawer** | A persistent handle on the left opens the Word / Markdown / PDF outline or PPT thumbnails. The document shifts right instead of being covered. |
 | 🛟 | **Write protection** | Before overwriting an Office file, the last 10 versions are backed up to the plugin data folder (never next to your files). An mtime-based optimistic lock prevents overwrites, and external changes refresh within about a second. |
 | ↗️ | **Open in default app** | The `↗` button opens the file in your system default (Word, WPS, PowerPoint, Excel, VS Code, Typora and so on). Script files such as `.js` open in an editor instead of being executed. |
-| 📴 | **Offline** | All rendering engines ship with the plugin and make no external network requests. External links open only when you `Ctrl+Click` them. |
+| 🔔 | **Update notice and one-click update** | Checks GitHub Releases for the latest stable version at startup and every 6 hours. When there is one, a "New version vX.Y.Z" notice appears at the right of the top bar with a changelog summary, and you can choose "Install now", "Remind me later" (24 hours) or "Ignore this version". The download is verified with SHA-256, a failed install rolls back automatically, and "Restart now" applies the update. |
+| 📴 | **Offline rendering** | All rendering engines ship with the plugin, and your document content is never uploaded. The only network use is the update check (GitHub only), which is skipped silently when offline and can be [turned off](#faq). External links open only when you `Ctrl+Click` them. |
 
 <a id="formats"></a>
 
@@ -128,7 +129,7 @@ cd antigravity-quickdoc
 chmod +x ./install.sh && ./install.sh
 ```
 
-Restart Antigravity once afterwards.
+Restart Antigravity once afterwards. Later versions can be installed in one click from the panel.
 
 <a id="shortcuts"></a>
 
@@ -206,6 +207,20 @@ Yes, within about a second. If you have unsaved edits in QuickDoc, the optimisti
 
 </details>
 
+<details>
+<summary><b>Does QuickDoc go online? How do I turn off update checks?</b></summary>
+
+Previewing and editing happen entirely on your machine. The only network use is checking for and downloading new versions, and it only talks to GitHub (`api.github.com` and its download hosts). To turn off the automatic check, set the environment variable `QUICKDOC_UPDATE_CHECK=0` for the QuickDoc server, for example in the `env` field of `sidecars/viewer/sidecar.json`, then restart Antigravity.
+
+</details>
+
+<details>
+<summary><b>What if a one-click update fails?</b></summary>
+
+A failed install rolls back to the previous version automatically. The panel shows "Update failed" with the reason; click "Retry install". If it keeps failing, download the offline bundle from [Releases](https://github.com/hzltt9178/antigravity-quickdoc/releases/latest) and install it manually as in Option 1.
+
+</details>
+
 <a id="development"></a>
 
 ## 🛠️ Development
@@ -213,7 +228,7 @@ Yes, within about a second. If you have unsaved edits in QuickDoc, the optimisti
 ```bash
 cd sidecars/viewer
 npm install
-npm test        # run the smoke tests
+npm test        # run the smoke and updater tests
 ```
 
 Layout:
@@ -223,7 +238,7 @@ Layout:
 | `plugin.json` | Plugin manifest |
 | `sidecars/viewer/server.mjs` | Local server (listens on `127.0.0.1` only) |
 | `sidecars/viewer/public/` | Front-end UI |
-| `sidecars/viewer/lib/` | Lossless Word / PPT / Excel editing, backups, path guard |
+| `sidecars/viewer/lib/` | Lossless Word / PPT / Excel editing, backups, path guard, update check and install |
 | `install.*` / `uninstall.*` | Install and uninstall scripts |
 
 Bug reports and suggestions are welcome in [Issues](https://github.com/hzltt9178/antigravity-quickdoc/issues).

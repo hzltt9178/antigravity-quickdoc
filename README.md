@@ -51,7 +51,8 @@
 | 📑 | **大纲与缩略图抽屉** | 左侧常驻把手，展开后显示 Word / Markdown / PDF 大纲或 PPT 幻灯片缩略图，正文向右让位，不遮挡。 |
 | 🛟 | **防写坏** | 覆盖 Office 文档前自动备份最近 10 份到插件数据目录，不污染原文件夹；用修改时间做乐观锁；文件被外部改动后约 1 秒内自动刷新。 |
 | ↗️ | **系统默认软件打开** | 右上角 `↗` 用 Word / WPS / PowerPoint / Excel / VS Code / Typora 等本机默认软件打开当前文件。`.js` 等脚本类文件会改用编辑器打开，不会被执行。 |
-| 📴 | **离线运行** | 渲染引擎全部随插件打包，不请求外部网络；外部链接只在你 `Ctrl+Click` 时才会打开。 |
+| 🔔 | **更新提示与一键更新** | 启动后及之后每 6 小时检查一次 GitHub Releases 的最新正式版。有新版本时顶栏右侧出现「新版本 vX.Y.Z」，可查看更新日志摘要，并选择「立即安装」「稍后提醒」（24 小时）或「忽略此版本」。安装前校验 SHA-256，失败自动回滚，装完点「立即重启生效」。 |
+| 📴 | **离线渲染** | 渲染引擎全部随插件打包，文档内容不会上传。唯一的联网行为是检查更新（只访问 GitHub），离线或网络异常时静默跳过，也可以[关闭](#faq)；外部链接只在你 `Ctrl+Click` 时才会打开。 |
 
 <a id="formats"></a>
 
@@ -128,7 +129,7 @@ cd antigravity-quickdoc
 chmod +x ./install.sh && ./install.sh
 ```
 
-装完后同样需要重启一次 Antigravity。
+装完后同样需要重启一次 Antigravity。之后的新版本可以直接在面板里一键更新。
 
 <a id="shortcuts"></a>
 
@@ -206,6 +207,20 @@ macOS 上把 `Ctrl` 换成 `⌘`。
 
 </details>
 
+<details>
+<summary><b>QuickDoc 会联网吗？怎么关掉更新检查？</b></summary>
+
+文档的预览和编辑完全在本机完成。唯一的联网行为是检查和下载新版本，只访问 GitHub（`api.github.com` 及其下载域名）。想关掉自动检查，给 QuickDoc 服务设置环境变量 `QUICKDOC_UPDATE_CHECK=0`，例如写进 `sidecars/viewer/sidecar.json` 的 `env` 字段，然后重启 Antigravity。
+
+</details>
+
+<details>
+<summary><b>一键更新失败了怎么办？</b></summary>
+
+安装过程出错会自动回滚到旧版本，面板里会显示「更新失败」和原因，点「重试安装」即可。反复失败的话，到 [Releases](https://github.com/hzltt9178/antigravity-quickdoc/releases/latest) 下载离线整合包，按安装方式一手动覆盖。
+
+</details>
+
 <a id="development"></a>
 
 ## 🛠️ 开发
@@ -213,7 +228,7 @@ macOS 上把 `Ctrl` 换成 `⌘`。
 ```bash
 cd sidecars/viewer
 npm install
-npm test        # 运行冒烟测试
+npm test        # 运行冒烟测试和更新模块测试
 ```
 
 项目结构：
@@ -223,7 +238,7 @@ npm test        # 运行冒烟测试
 | `plugin.json` | 插件清单 |
 | `sidecars/viewer/server.mjs` | 本地服务（仅监听 `127.0.0.1`） |
 | `sidecars/viewer/public/` | 前端界面 |
-| `sidecars/viewer/lib/` | Word / PPT / Excel 无损编辑、备份、路径校验 |
+| `sidecars/viewer/lib/` | Word / PPT / Excel 无损编辑、备份、路径校验、更新检查与安装 |
 | `install.*` / `uninstall.*` | 安装与卸载脚本 |
 
 欢迎通过 [Issues](https://github.com/hzltt9178/antigravity-quickdoc/issues) 反馈问题和建议。

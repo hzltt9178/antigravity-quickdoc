@@ -4,6 +4,16 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **New-version notice and one-click update**:
+  - The sidecar server checks GitHub Releases for the latest stable SemVer version (asynchronously after startup, then cached and re-checked silently every 6 hours). Drafts and pre-releases are ignored, and being offline or hitting network errors is completely silent and never blocks the main features.
+  - A restrained update capsule (a small dot plus `New version vX.Y.Z`) sits at the right of the QuickDoc top bar. Expand it to see a changelog summary, "Install now", "Remind me later" (24 hours) and "Ignore this version"; the empty state also has a manual "Check for updates" button.
+  - One-click install streams the `antigravity-quickdoc.tar.gz` download (fits the 384 MB memory limit), verifies it against `SHA256SUMS.txt` / the GitHub asset SHA-256 digest, extracts it with a pure-Node streaming extractor (no symlinks, path-traversal protected), derives the plugin install folder at runtime and keeps user data and settings, rolls back to the old version automatically on failure, and can restart the sidecar in one click so the update takes effect.
+
+---
+
 ## [1.3.0] - 2026-12-19
 
 ### Added
