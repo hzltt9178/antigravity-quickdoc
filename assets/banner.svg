@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-labelledby="t d">
+  <title id="t">QuickDoc</title>
+  <desc id="d">QuickDoc: document viewer and editor side panel for Google Antigravity. Word, PPT, Excel, PDF, Markdown, Code, Media.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F7FAFF" />
+      <stop offset="1" stop-color="#DAE7FF" />
+    </linearGradient>
+    <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#2563EB" fill-opacity="0.10" />
+    </pattern>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#1E3A8A" flood-opacity="0.18" />
+    </filter>
+    <filter id="sh2" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#1E3A8A" flood-opacity="0.18" />
+    </filter>
+    <clipPath id="win">
+      <rect x="690" y="36" width="540" height="248" rx="14" />
+    </clipPath>
+  </defs>
+
+  <!-- background -->
+  <rect width="1280" height="320" rx="16" fill="url(#bg)" />
+  <rect width="1280" height="320" rx="16" fill="url(#dots)" />
+  <circle cx="1170" cy="40" r="130" fill="#93C5FD" fill-opacity="0.28" />
+  <circle cx="600" cy="330" r="110" fill="#BFDBFE" fill-opacity="0.45" />
+
+  <!-- sparkles -->
+  <g stroke="#60A5FA" stroke-width="3" stroke-linecap="round">
+    <path d="M610 52v14M603 59h14" />
+    <path d="M1250 168v12M1244 174h12" />
+    <path d="M668 296v10M663 301h10" />
+  </g>
+  <path d="M520 40l3 7 7 3-7 3-3 7-3-7-7-3 7-3z" fill="#2563EB" fill-opacity="0.55" />
+
+  <!-- left: text -->
+  <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">
+    <text x="64" y="96" font-family="Consolas, 'SFMono-Regular', Menlo, 'Courier New', monospace" font-size="14" letter-spacing="2.4" fill="#3B5BA9">GOOGLE ANTIGRAVITY / SIDEBAR PLUGIN</text>
+    <text x="60" y="178" font-size="84" font-weight="800" letter-spacing="-2" fill="#0F1B3D">QuickDoc<tspan fill="#2563EB">_</tspan></text>
+    <text x="64" y="226" font-size="21" fill="#33415C">Word · PPT · Excel · PDF · Markdown · Code · Media</text>
+    <text x="64" y="258" font-size="15" fill="#6B7A99">Preview and edit local documents in place, then send quotes straight to the AI.</text>
+  </g>
+
+  <!-- floating file cards -->
+  <g filter="url(#sh2)">
+    <g transform="translate(628 66) rotate(7)">
+      <rect width="54" height="68" rx="8" fill="#FFFFFF" stroke="#D6E0F5" />
+      <rect x="9" y="11" width="30" height="5" rx="2.5" fill="#D5DCEA" />
+      <rect x="9" y="21" width="22" height="5" rx="2.5" fill="#E4EAF6" />
+      <rect x="8" y="40" width="38" height="16" rx="4" fill="#16A34A" />
+      <text x="27" y="52" font-family="'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" text-anchor="middle" fill="#FFFFFF">XLSX</text>
+    </g>
+    <g transform="translate(622 196) rotate(-7)">
+      <rect width="54" height="68" rx="8" fill="#FFFFFF" stroke="#D6E0F5" />
+      <rect x="9" y="11" width="30" height="5" rx="2.5" fill="#D5DCEA" />
+      <rect x="9" y="21" width="22" height="5" rx="2.5" fill="#E4EAF6" />
+      <rect x="8" y="40" width="38" height="16" rx="4" fill="#DC2626" />
+      <text x="27" y="52" font-family="'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" text-anchor="middle" fill="#FFFFFF">PDF</text>
+    </g>
+  </g>
+
+  <!-- right: sidebar window -->
+  <g filter="url(#sh)">
+    <rect x="690" y="36" width="540" height="248" rx="14" fill="#FFFFFF" />
+  </g>
+  <g clip-path="url(#win)" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">
+    <!-- title bar -->
+    <rect x="690" y="36" width="540" height="34" fill="#FFFFFF" />
+    <line x1="690" y1="70" x2="1230" y2="70" stroke="#E4E6EA" />
+    <circle cx="710" cy="53" r="4.5" fill="#F87171" />
+    <circle cx="726" cy="53" r="4.5" fill="#FBBF24" />
+    <circle cx="742" cy="53" r="4.5" fill="#34D399" />
+    <g font-size="11" font-weight="700" text-anchor="middle">
+      <rect x="772" y="43" width="52" height="20" rx="10" fill="#2563EB" />
+      <text x="798" y="57" fill="#FFFFFF">DOCX</text>
+      <rect x="832" y="43" width="52" height="20" rx="10" fill="#EEF3FF" />
+      <text x="858" y="57" fill="#3B5BA9">PPTX</text>
+      <rect x="892" y="43" width="52" height="20" rx="10" fill="#EEF3FF" />
+      <text x="918" y="57" fill="#3B5BA9">XLSX</text>
+      <rect x="952" y="43" width="44" height="20" rx="10" fill="#EEF3FF" />
+      <text x="974" y="57" fill="#3B5BA9">PDF</text>
+      <rect x="1004" y="43" width="40" height="20" rx="10" fill="#EEF3FF" />
+      <text x="1024" y="57" fill="#3B5BA9">MD</text>
+    </g>
+
+    <!-- outline drawer -->
+    <rect x="690" y="71" width="100" height="213" fill="#F4F7FD" />
+    <line x1="790" y1="71" x2="790" y2="284" stroke="#E4E6EA" />
+    <rect x="706" y="92" width="62" height="7" rx="3.5" fill="#2563EB" />
+    <rect x="718" y="110" width="46" height="6" rx="3" fill="#C5D3F0" />
+    <rect x="718" y="125" width="54" height="6" rx="3" fill="#C5D3F0" />
+    <rect x="706" y="146" width="58" height="7" rx="3.5" fill="#9FB2DD" />
+    <rect x="718" y="164" width="42" height="6" rx="3" fill="#C5D3F0" />
+    <rect x="718" y="179" width="50" height="6" rx="3" fill="#C5D3F0" />
+    <rect x="706" y="200" width="54" height="7" rx="3.5" fill="#9FB2DD" />
+    <!-- drawer handle -->
+    <rect x="786" y="138" width="8" height="50" rx="4" fill="#2563EB" />
+
+    <!-- shell + paper -->
+    <rect x="791" y="71" width="439" height="213" fill="#F4F5F7" />
+    <rect x="826" y="86" width="372" height="220" rx="4" fill="#FFFFFF" stroke="#E4E6EA" />
+    <rect x="852" y="104" width="150" height="12" rx="6" fill="#1F2A44" />
+    <rect x="852" y="131" width="310" height="7" rx="3.5" fill="#D5DCEA" />
+    <rect x="852" y="145" width="296" height="7" rx="3.5" fill="#D5DCEA" />
+    <rect x="852" y="159" width="236" height="7" rx="3.5" fill="#D5DCEA" />
+    <rect x="852" y="173" width="226" height="15" rx="3" fill="#FEF08A" />
+    <rect x="856" y="178" width="214" height="7" rx="3.5" fill="#8B97B5" />
+
+    <!-- table -->
+    <g fill="#FFFFFF" stroke="#D5DCEA">
+      <rect x="852" y="204" width="84" height="22" />
+      <rect x="936" y="204" width="84" height="22" />
+      <rect x="1020" y="204" width="84" height="22" />
+      <rect x="852" y="226" width="84" height="22" />
+      <rect x="936" y="226" width="84" height="22" />
+      <rect x="1020" y="226" width="84" height="22" />
+      <rect x="852" y="248" width="84" height="22" />
+      <rect x="936" y="248" width="84" height="22" />
+      <rect x="1020" y="248" width="84" height="22" />
+    </g>
+    <rect x="852" y="204" width="84" height="22" fill="#F4F7FD" stroke="#D5DCEA" />
+    <rect x="936" y="204" width="84" height="22" fill="#F4F7FD" stroke="#D5DCEA" />
+    <rect x="1020" y="204" width="84" height="22" fill="#F4F7FD" stroke="#D5DCEA" />
+    <g fill="#B7C3DF">
+      <rect x="860" y="213" width="34" height="5" rx="2.5" />
+      <rect x="944" y="213" width="28" height="5" rx="2.5" />
+      <rect x="1028" y="213" width="38" height="5" rx="2.5" />
+    </g>
+    <g fill="#D5DCEA">
+      <rect x="860" y="235" width="40" height="5" rx="2.5" />
+      <rect x="944" y="235" width="30" height="5" rx="2.5" />
+      <rect x="1028" y="235" width="46" height="5" rx="2.5" />
+      <rect x="860" y="257" width="28" height="5" rx="2.5" />
+      <rect x="944" y="257" width="44" height="5" rx="2.5" />
+    </g>
+    <rect x="937" y="227" width="82" height="20" fill="#2563EB" fill-opacity="0.08" stroke="#2563EB" stroke-width="2" />
+  </g>
+
+  <!-- floating quote capsule -->
+  <g filter="url(#sh2)">
+    <rect x="1094" y="165" width="74" height="26" rx="13" fill="#0F1B3D" />
+    <path d="M1108 173.500h5.500v5.500c0 3-1.500 4.500-4 5M1118 173.500h5.500v5.500c0 3-1.500 4.500-4 5" fill="none" stroke="#93C5FD" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="1131" y="182.500" font-family="'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#FFFFFF">Quote</text>
+  </g>
+
+  <!-- floating saved pill -->
+  <g filter="url(#sh2)">
+    <rect x="1112" y="236" width="104" height="34" rx="17" fill="#10B981" />
+    <circle cx="1132" cy="253" r="9" fill="#FFFFFF" fill-opacity="0.22" />
+    <path d="M1127.500 253l3.200 3.200 5.800-5.800" fill="none" stroke="#FFFFFF" stroke-width="2.600" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="1148" y="258" font-family="'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#FFFFFF">Saved</text>
+  </g>
+</svg>
