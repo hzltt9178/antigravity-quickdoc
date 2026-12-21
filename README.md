@@ -7,10 +7,7 @@
   <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/hzltt9178/antigravity-quickdoc?style=flat-square&color=10B981"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-475569?style=flat-square">
   <img alt="Antigravity Plugin" src="https://img.shields.io/badge/Antigravity%20Plugin-%E2%89%A5%202.0-2563EB?style=flat-square">
-  <img alt="Node.js >= 20" src="https://img.shields.io/badge/node-%E2%89%A5%2020-339933?style=flat-square&logo=nodedotjs&logoColor=white">
-  <a href="https://github.com/hzltt9178/antigravity-quickdoc/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/hzltt9178/antigravity-quickdoc/total?style=flat-square&color=F59E0B"></a>
-  <a href="https://github.com/hzltt9178/antigravity-quickdoc/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/hzltt9178/antigravity-quickdoc?style=flat-square&color=EAB308"></a>
-  <a href="https://github.com/hzltt9178/antigravity-quickdoc/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/hzltt9178/antigravity-quickdoc?style=flat-square&color=64748B"></a>
+  <img alt="Node.js 20+" src="https://img.shields.io/badge/node-%E2%89%A5%2020-339933?style=flat-square&logo=nodedotjs&logoColor=white">
 </p>
 
 <p>
