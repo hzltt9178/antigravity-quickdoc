@@ -16,6 +16,7 @@ import {
   parseGitHubRelease,
   parseSha256Sums,
   extractTarGzSafe,
+  replacePluginDirectory,
   createUpdateManager,
 } from '../lib/updater.mjs';
 
@@ -287,6 +288,40 @@ async function run() {
       (err) => err && err.code === 'UNSAFE_TAR_PATH',
     );
 
+    // Windows-unsafe paths: ./C:/..., NTFS ADS, reserved device name, trailing dot
+    for (const [label, badName] of [
+      ['rel-drive', './C:/evil.txt'],
+      ['ads', 'plugin.json:hidden'],
+      ['win-device', 'dir/CON.txt'],
+      ['trailing-dot', 'dir/file.'],
+    ]) {
+      const p = path.join(tarTestDir, `${label}.tar.gz`);
+      fs.writeFileSync(p, buildTarGz([{ name: badName, content: 'x' }]));
+      await assert.rejects(
+        extractTarGzSafe(p, path.join(tarTestDir, `out-${label}`)),
+        (err) => err && err.code === 'UNSAFE_TAR_PATH',
+        `Expected UNSAFE_TAR_PATH for ${badName}`,
+      );
+    }
+
+    // Corrupted tar header checksum must be rejected
+    const badCksumHeader = makeTarHeader('ok.txt', 0, '0', 0o644);
+    badCksumHeader[0] = 0x58; // mutate name without recalculating checksum
+    const badCksumTar = path.join(tarTestDir, 'bad-cksum.tar.gz');
+    fs.writeFileSync(badCksumTar, zlib.gzipSync(Buffer.concat([badCksumHeader, Buffer.alloc(1024, 0)])));
+    await assert.rejects(
+      extractTarGzSafe(badCksumTar, path.join(tarTestDir, 'out-bad-cksum')),
+      (err) => err && err.code === 'INVALID_TAR_HEADER',
+    );
+
+    // Truncated tar without EOF zero blocks must be rejected
+    const truncTar = path.join(tarTestDir, 'trunc.tar.gz');
+    fs.writeFileSync(truncTar, zlib.gzipSync(makeTarHeader('empty.txt', 0, '0', 0o644)));
+    await assert.rejects(
+      extractTarGzSafe(truncTar, path.join(tarTestDir, 'out-trunc')),
+      (err) => err && err.code === 'TRUNCATED_ARCHIVE',
+    );
+
     // Verify compatibility with real OS tar (bsdtar on Windows/macOS, GNU tar on Linux)
     const osTarSrc = path.join(tarTestDir, 'os-tar-src');
     createFakePluginDir(osTarSrc, '1.4.1');
@@ -472,9 +507,24 @@ async function run() {
       const digestMismatch = await badMgr.startInstall().promise;
       assert.equal(digestMismatch.ok, false);
       assert.equal(digestMismatch.code, 'CHECKSUM_MISMATCH');
-      includeChecksumAsset = true;
+
+      // Fail closed when BOTH SHA256SUMS.txt and asset digest are absent
+      includeChecksumAsset = false;
       assetDigest = '';
+      await badMgr.checkForUpdates({ force: true });
+      const noChecksumRes = await badMgr.startInstall().promise;
+      assert.equal(noChecksumRes.ok, false);
+      assert.equal(noChecksumRes.code, 'CHECKSUM_MISSING');
+
+      // Cross-check: SHA256SUMS.txt matches, but asset.digest disagrees -> must fail!
+      includeChecksumAsset = true;
       checksumBody = `${sha256Hex(tarballBytes)}  antigravity-quickdoc.tar.gz\n`;
+      assetDigest = `sha256:${'c'.repeat(64)}`;
+      await badMgr.checkForUpdates({ force: true });
+      const crossMismatch = await badMgr.startInstall().promise;
+      assert.equal(crossMismatch.ok, false);
+      assert.equal(crossMismatch.code, 'CHECKSUM_MISMATCH');
+      assetDigest = '';
 
       // ---------------------------------------------------------------------
       // 6. Mid-install write failure triggers automatic rollback
@@ -516,6 +566,53 @@ async function run() {
       assert.equal(fs.existsSync(path.join(rbPluginDir, 'new-feature.txt')), false, 'Newly added files must be removed on rollback');
       assert.equal(fs.readFileSync(path.join(rbPluginDir, 'AGENTS.md'), 'utf8'), 'workspace dev rules must stay\n');
       assert.equal(fs.readFileSync(path.join(rbPluginDir, 'rules', 'AGENTS.local.md'), 'utf8'), 'user local rule must stay\n');
+
+      // 6b. Structural transitions (File->Dir & Dir->File) + rollback + local file protection
+      console.log('6b. Testing File->Dir / Dir->File structural transitions & rollback...');
+      const structOld = path.join(TEST_ROOT, 'struct-old');
+      const structNew = path.join(TEST_ROOT, 'struct-new');
+      const structBak = path.join(TEST_ROOT, 'struct-bak');
+      createFakePluginDir(structOld, '1.3.0');
+      fs.writeFileSync(path.join(structOld, 'morph-a'), 'was-a-file');
+      fs.mkdirSync(path.join(structOld, 'morph-b'), { recursive: true });
+      fs.writeFileSync(path.join(structOld, 'morph-b', 'inner.txt'), 'was-inside-dir');
+
+      createFakePluginDir(structNew, '1.4.0');
+      fs.rmSync(path.join(structNew, 'AGENTS.md'), { force: true });
+      fs.rmSync(path.join(structNew, 'rules', 'AGENTS.local.md'), { force: true });
+      fs.mkdirSync(path.join(structNew, 'morph-a'), { recursive: true });
+      fs.writeFileSync(path.join(structNew, 'morph-a', 'child.txt'), 'now-a-dir');
+      fs.writeFileSync(path.join(structNew, 'morph-b'), 'now-a-file');
+
+      // First fail mid-write to verify full rollback of both transitions
+      await assert.rejects(
+        replacePluginDirectory(structNew, structOld, structBak, {
+          onBeforeWriteFile: async (rel) => {
+            if (rel === 'morph-b') throw Object.assign(new Error('boom'), { code: 'ENOSPC' });
+          },
+        }),
+        (err) => err && err.rolledBack === true,
+      );
+      assert.equal(fs.readFileSync(path.join(structOld, 'morph-a'), 'utf8'), 'was-a-file');
+      assert.equal(fs.readFileSync(path.join(structOld, 'morph-b', 'inner.txt'), 'utf8'), 'was-inside-dir');
+
+      // Now verify happy-path transition succeeds
+      fs.rmSync(structBak, { recursive: true, force: true });
+      const structOk = await replacePluginDirectory(structNew, structOld, structBak);
+      assert.equal(structOk.ok, true);
+      assert.equal(fs.readFileSync(path.join(structOld, 'morph-a', 'child.txt'), 'utf8'), 'now-a-dir');
+      assert.equal(fs.readFileSync(path.join(structOld, 'morph-b'), 'utf8'), 'now-a-file');
+
+      // Protect preserved *.local.* file inside a directory when update tries Dir->File
+      const conflictOld = path.join(TEST_ROOT, 'conflict-old');
+      createFakePluginDir(conflictOld, '1.3.0');
+      fs.mkdirSync(path.join(conflictOld, 'morph-b'), { recursive: true });
+      fs.writeFileSync(path.join(conflictOld, 'morph-b', 'user.local.json'), '{}');
+      await assert.rejects(
+        replacePluginDirectory(structNew, conflictOld, path.join(TEST_ROOT, 'conflict-bak')),
+        (err) => err && err.code === 'LOCAL_FILE_CONFLICT',
+      );
+      assert.equal(fs.existsSync(path.join(conflictOld, 'morph-b', 'user.local.json')), true);
 
       // ---------------------------------------------------------------------
       // 7. Full one-click install happy path + user data & local file preservation
@@ -585,7 +682,14 @@ async function run() {
         assert.equal(checked.hasUpdate, true);
         assert.equal(checked.shouldNotify, true);
 
-        // Remind later
+        // Remind later (invalid version must return 400)
+        const badRemind = await fetch(`${baseUrl}/api/update/remind-later`, {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ version: 'not-semver', hours: 12 }),
+        });
+        assert.equal(badRemind.status, 400);
+
         const reminded = await (await fetch(`${baseUrl}/api/update/remind-later`, {
           method: 'POST',
           headers: { ...auth, 'Content-Type': 'application/json' },

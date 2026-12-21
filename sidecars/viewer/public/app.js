@@ -49,7 +49,7 @@
     quoteText: '', quoteLockUntil: 0, quotes: [], quoteNextId: 1, quoteSending: false,
     switchItems: [], switchIndex: 0,
     mdPrefix: '', mdBlocks: null, theme: 'light', mediaQuery: null, zoomTimer: 0,
-    updateStatus: null, updatePanelOpen: false, updatePollTimer: 0, updateCheckPollCount: 0,
+    updateStatus: null, updatePanelOpen: false, updatePollTimer: 0, updateCheckPollCount: 0, updatePollErrCount: 0,
     updateChecking: false, updateRestarting: false, updateRestartHint: '', lastUpdateFetchAt: 0
   };
 
@@ -385,9 +385,11 @@
     var lines = text.split(/\r?\n/);
     var out = [];
     var maxLines = 28;
-    for (var i = 0; i < lines.length && out.length < maxLines; i++) {
+    var truncated = false;
+    for (var i = 0; i < lines.length; i++) {
       var line = lines[i].trim();
       if (!line || /^---+$/.test(line)) continue;
+      if (out.length >= maxLines) { truncated = true; break; }
       // Strip simple inline markdown emphasis for clean plain-text summary
       var clean = line.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
       if (/^#{1,4}\s+/.test(clean)) {
@@ -398,7 +400,7 @@
         out.push('<div class="upd-notes-p">' + esc(clean) + '</div>');
       }
     }
-    if (lines.length > maxLines) out.push('<div class="upd-notes-empty">… 更多内容请查看 GitHub Release</div>');
+    if (truncated) out.push('<div class="upd-notes-empty">… 更多内容请查看 GitHub Release</div>');
     return out.length ? out.join('') : '<div class="upd-notes-empty">暂无更新日志摘要</div>';
   }
   function isUpdateBusy(st) {
@@ -495,7 +497,8 @@
     html.push('<div class="upd-notes">' + formatReleaseNotesHtml(st.releaseNotes) + '</div>');
 
     if (busy) {
-      var pct = phase === 'downloading' ? Math.max(8, Number(inst.progress) || 0)
+      var dlPct = Math.max(0, Math.min(100, Number(inst.progress) || 0));
+      var pct = phase === 'downloading' ? (8 + Math.round(dlPct * 0.76))
         : (phase === 'verifying' ? 88 : (phase === 'extracting' ? 94 : 98));
       html.push('<div class="upd-progress-wrap">' +
         '<div class="upd-progress-bar"><div class="upd-progress-fill" style="width:' + pct + '%"></div></div>' +
@@ -528,8 +531,14 @@
     }
     html.push('<div class="upd-actions">' + actions.join('') + '</div>');
 
+    var prevNotes = panel.querySelector('.upd-notes');
+    var prevNotesScroll = prevNotes ? prevNotes.scrollTop : 0;
     panel.innerHTML = html.join('');
     panel.classList.remove('hidden');
+    if (prevNotesScroll > 0) {
+      var nextNotes = panel.querySelector('.upd-notes');
+      if (nextNotes) nextNotes.scrollTop = prevNotesScroll;
+    }
   }
   function stopUpdatePoll() {
     if (state.updatePollTimer) {
@@ -564,9 +573,16 @@
   }
   async function fetchUpdateStatus() {
     try {
-      var st = await apiGet('/api/update/status', 8000);
+      var st = await apiGet('/api/update/status', 10000);
+      state.updatePollErrCount = 0;
       applyUpdateStatus(st);
-    } catch (e) { /* silent failure, never block main viewer */ }
+    } catch (e) {
+      // Keep polling with backoff while an install is actively running so transient timeouts never strand the UI
+      if (isUpdateBusy(state.updateStatus) && state.updatePollErrCount < 20) {
+        state.updatePollErrCount += 1;
+        startUpdatePoll(1000);
+      }
+    }
   }
   async function triggerCheckUpdate(manual) {
     if (state.updateChecking) return;
@@ -632,7 +648,7 @@
     }
   }
   async function openReleasePage(targetUrl) {
-    if (!targetUrl) return;
+    if (!targetUrl || !/^https?:\/\//i.test(String(targetUrl).trim())) return;
     try {
       var inIframe = false, sameOriginParent = false;
       try {
@@ -657,6 +673,10 @@
   }
   async function triggerRestartAfterUpdate() {
     if (state.updateRestarting) return;
+    if (state.dirty) {
+      var okRestart = window.confirm('当前文档有未保存的修改，立即重启 QuickDoc 将丢失未保存内容。确认继续重启吗？');
+      if (!okRestart) return;
+    }
     var expectedVer = (state.updateStatus && (state.updateStatus.installedVersion || state.updateStatus.latestVersion)) || '';
     var oldVer = (state.updateStatus && state.updateStatus.currentVersion) || '';
     state.updateRestarting = true;
@@ -665,7 +685,13 @@
     try {
       await apiPost('/api/update/restart', {});
     } catch (err) {
-      // Server may close connection quickly when exiting
+      if (err && err.status >= 400) {
+        state.updateRestarting = false;
+        renderUpdatePanel();
+        toast('无法重启：' + (err.message || ('HTTP ' + err.status)));
+        return;
+      }
+      // Network close errors are expected when the server exits immediately
     }
     var deadline = Date.now() + 10000;
     async function waitForRestart() {

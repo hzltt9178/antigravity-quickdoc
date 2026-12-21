@@ -75,13 +75,15 @@ button{cursor:pointer}
 .tb-tools button{padding:0 6px !important;font-size:13px}
 
 /* ---------- update notifier pill & popover ---------- */
+#tbUpdateSlot:empty{display:none}
 .tb-update-btn{
   height:22px !important;padding:0 8px !important;border-radius:999px !important;
   border:1px solid rgba(47,111,235,.26) !important;
   background:rgba(47,111,235,.09) !important;
   color:var(--accent) !important;font-size:11px !important;font-weight:500;
-  gap:5px !important;max-width:168px;flex:0 0 auto;
+  gap:5px !important;max-width:168px;flex:0 1 auto;min-width:0;
 }
+@media (max-width:440px){.tb-update-btn{max-width:118px;padding:0 6px !important}}
 .tb-update-btn:hover{background:rgba(47,111,235,.15) !important;border-color:rgba(47,111,235,.42) !important}
 :root[data-qd-theme="dark"] .tb-update-btn{
   background:rgba(76,141,255,.15) !important;border-color:rgba(76,141,255,.32) !important;color:#82b4ff !important;
@@ -742,4 +744,4 @@ button{cursor:pointer}
   display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;
 }
 
-@media (prefers-reduced-motion:reduce){*{transition:none !important}}
+@media (prefers-reduced-motion:reduce){*{transition:none !important;animation:none !important}}

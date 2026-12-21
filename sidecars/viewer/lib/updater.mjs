@@ -74,8 +74,9 @@ function comparePrerelease(a, b) {
     const leftNum = /^\d+$/.test(left);
     const rightNum = /^\d+$/.test(right);
     if (leftNum && rightNum) {
-      const diff = Number(left) - Number(right);
-      if (diff !== 0) return diff > 0 ? 1 : -1;
+      const lBig = BigInt(left);
+      const rBig = BigInt(right);
+      if (lBig !== rBig) return lBig > rBig ? 1 : -1;
     } else if (leftNum) {
       return -1;
     } else if (rightNum) {
@@ -108,7 +109,7 @@ function isStableSemver(raw) {
 
 function isAllowedHost(hostname, allowLocalHttp) {
   const host = String(hostname || '').toLowerCase();
-  if (allowLocalHttp && (host === '127.0.0.1' || host === 'localhost' || host === '::1')) {
+  if (allowLocalHttp && (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]')) {
     return true;
   }
   if (ALLOWED_GITHUB_HOSTS.has(host)) return true;
@@ -129,7 +130,8 @@ function validateDownloadUrl(rawUrl, { allowLocalHttp = false } = {}) {
     return { ok: false, error: '下载地址格式无效' };
   }
   const protocol = parsed.protocol.toLowerCase();
-  const isLocal = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1';
+  const hostLower = parsed.hostname.toLowerCase();
+  const isLocal = hostLower === '127.0.0.1' || hostLower === 'localhost' || hostLower === '::1' || hostLower === '[::1]';
   if (protocol === 'https:') {
     if (!isAllowedHost(parsed.hostname, allowLocalHttp)) {
       return { ok: false, error: `拒绝从非受信任主机下载: ${parsed.hostname}` };
@@ -429,8 +431,9 @@ function readTarString(buf, start, length) {
 
 function readTarOctalOrBase256(buf, start, length) {
   if ((buf[start] & 0x80) !== 0) {
-    // GNU/POSIX base-256 unsigned integer
-    let val = 0n;
+    // Reject negative base-256 numbers (bit 6 set in two's complement)
+    if ((buf[start] & 0x40) !== 0) return -1;
+    let val = BigInt(buf[start] & 0x3f);
     for (let i = 1; i < length; i++) {
       val = (val << 8n) + BigInt(buf[start + i]);
     }
@@ -441,6 +444,19 @@ function readTarOctalOrBase256(buf, start, length) {
   if (!str) return 0;
   if (!/^[0-7]+$/.test(str)) return -1;
   return parseInt(str, 8);
+}
+
+function verifyTarHeaderChecksum(block) {
+  const stored = readTarOctalOrBase256(block, 148, 8);
+  if (stored < 0) return false;
+  let unsignedSum = 0;
+  let signedSum = 0;
+  for (let i = 0; i < 512; i++) {
+    const b = (i >= 148 && i < 156) ? 0x20 : block[i];
+    unsignedSum += b;
+    signedSum += (b > 127 ? b - 256 : b);
+  }
+  return stored === unsignedSum || stored === signedSum;
 }
 
 function isZeroBlock(block) {
@@ -475,6 +491,9 @@ function parsePaxRecords(buffer) {
   return records;
 }
 
+const WIN_RESERVED_NAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i;
+const WIN_ILLEGAL_CHARS_RE = /[\x00-\x1f<>:"|?*]/;
+
 function sanitizeTarEntryPath(rawPath, destDir) {
   if (typeof rawPath !== 'string' || !rawPath) return { skip: true };
   if (rawPath.includes('\0')) {
@@ -483,12 +502,18 @@ function sanitizeTarEntryPath(rawPath, destDir) {
     throw err;
   }
   let normalized = rawPath.replace(/\\/g, '/');
+  // Check absolute / drive-letter paths both before and after stripping leading "./"
   if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) {
     const err = new Error(`压缩包包含绝对路径: ${rawPath}`);
     err.code = 'UNSAFE_TAR_PATH';
     throw err;
   }
   while (normalized.startsWith('./')) normalized = normalized.slice(2);
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) {
+    const err = new Error(`压缩包包含绝对路径: ${rawPath}`);
+    err.code = 'UNSAFE_TAR_PATH';
+    throw err;
+  }
   normalized = normalized.replace(/\/+$/, '');
   if (!normalized || normalized === '.') return { skip: true };
 
@@ -496,6 +521,11 @@ function sanitizeTarEntryPath(rawPath, destDir) {
   for (const seg of segments) {
     if (!seg || seg === '.' || seg === '..') {
       const err = new Error(`压缩包包含路径穿越片段: ${rawPath}`);
+      err.code = 'UNSAFE_TAR_PATH';
+      throw err;
+    }
+    if (WIN_ILLEGAL_CHARS_RE.test(seg) || WIN_RESERVED_NAME_RE.test(seg) || /[. ]$/.test(seg)) {
+      const err = new Error(`压缩包包含不安全的文件名片段: ${rawPath}`);
       err.code = 'UNSAFE_TAR_PATH';
       throw err;
     }
@@ -540,7 +570,10 @@ async function extractTarGzSafe(tarGzPath, destDir, {
 
   let fileCount = 0;
   let totalBytes = 0;
+  let totalDecompressedBytes = 0;
+  const maxDecompressedBytes = maxBytes + 64 * 1024 * 1024;
   let zeroBlockCount = 0;
+  let eofReached = false;
 
   function closeCurrentFile() {
     if (currentFd !== null) {
@@ -574,9 +607,16 @@ async function extractTarGzSafe(tarGzPath, destDir, {
   function processHeader(block) {
     if (isZeroBlock(block)) {
       zeroBlockCount++;
+      if (zeroBlockCount >= 2) eofReached = true;
       return;
     }
     zeroBlockCount = 0;
+
+    if (!verifyTarHeaderChecksum(block)) {
+      const err = new Error('压缩包头部校验和无效');
+      err.code = 'INVALID_TAR_HEADER';
+      throw err;
+    }
 
     const rawName = readTarString(block, 0, 100);
     const fileMode = readTarOctalOrBase256(block, 100, 8);
@@ -613,10 +653,19 @@ async function extractTarGzSafe(tarGzPath, destDir, {
       return;
     }
 
+    // Harmless vendor/GNU metadata headers: skip WITHOUT clobbering pending PAX/GNU long-name state
+    if (typeflag === 'K' || typeflag === 'V' || typeflag === 'D' || typeflag === 'M' || typeflag === 'N') {
+      remainingData = 0;
+      remainingPad = size + pad;
+      mode = remainingPad > 0 ? 'SKIP' : 'HEADER';
+      return;
+    }
+
     const pax = nextPax ? { ...globalPax, ...nextPax } : globalPax;
     nextPax = null;
 
-    let entryName = prefix ? `${prefix}/${rawName}` : rawName;
+    const cleanPrefix = prefix.replace(/\/+$/, '');
+    let entryName = cleanPrefix ? `${cleanPrefix}/${rawName}` : rawName;
     if (nextGnuLongName) {
       entryName = nextGnuLongName;
       nextGnuLongName = '';
@@ -646,16 +695,9 @@ async function extractTarGzSafe(tarGzPath, destDir, {
       throw err;
     }
     if (typeflag !== '0' && typeflag !== '5') {
-      // Ignore harmless GNU/vendor metadata headers like 'K' or 'V', reject device/FIFO nodes
-      if (typeflag === '3' || typeflag === '4' || typeflag === '6') {
-        const err = new Error(`压缩包包含不支持的特殊文件类型 (${typeflag}): ${entryName}`);
-        err.code = 'UNSUPPORTED_ENTRY';
-        throw err;
-      }
-      remainingData = 0;
-      remainingPad = size + effectivePad;
-      mode = remainingPad > 0 ? 'SKIP' : 'HEADER';
-      return;
+      const err = new Error(`压缩包包含不支持的条目类型 (${typeflag}): ${entryName}`);
+      err.code = 'UNSUPPORTED_ENTRY';
+      throw err;
     }
 
     const safe = sanitizeTarEntryPath(entryName, destDir);
@@ -705,8 +747,15 @@ async function extractTarGzSafe(tarGzPath, destDir, {
 
   try {
     for await (const chunk of gunzip) {
+      totalDecompressedBytes += chunk.length;
+      if (totalDecompressedBytes > maxDecompressedBytes) {
+        const err = new Error('压缩包解压数据流超过安全上限');
+        err.code = 'ARCHIVE_LIMIT_EXCEEDED';
+        throw err;
+      }
+      if (eofReached) continue;
       let offset = 0;
-      while (offset < chunk.length) {
+      while (offset < chunk.length && !eofReached) {
         if (mode === 'HEADER') {
           const need = 512 - headerFilled;
           const take = Math.min(need, chunk.length - offset);
@@ -746,14 +795,14 @@ async function extractTarGzSafe(tarGzPath, destDir, {
       }
     }
   } catch (err) {
-    closeCurrentFile();
+    try { closeCurrentFile(); } catch { /* do not mask original error */ }
     input.destroy();
     gunzip.destroy();
     throw err;
   }
 
   closeCurrentFile();
-  if (mode !== 'HEADER' || (headerFilled > 0 && zeroBlockCount === 0)) {
+  if (mode !== 'HEADER' || (headerFilled > 0 && zeroBlockCount === 0) || (totalDecompressedBytes > 0 && zeroBlockCount === 0)) {
     const err = new Error('压缩包数据不完整或已截断');
     err.code = 'TRUNCATED_ARCHIVE';
     throw err;
@@ -896,18 +945,32 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function yieldEventLoop() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function copyFileWithRetry(src, dest, maxAttempts = 5) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  let lastErr;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      fs.copyFileSync(src, dest);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientLockError(err) || attempt === maxAttempts) break;
+      await sleep(attempt * 80);
+    }
+  }
+  throw lastErr;
+}
+
 async function atomicCopyFileWithRetry(src, dest, maxAttempts = 5) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  // If dest currently exists as a directory (rare structural change), remove it first
-  try {
-    if (fs.lstatSync(dest).isDirectory()) {
-      fs.rmSync(dest, { recursive: true, force: true });
-    }
-  } catch { /* ENOENT is normal */ }
 
   let lastErr;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const tmp = `${dest}.qd-upd-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const tmp = path.join(path.dirname(dest), `.qd-${crypto.randomBytes(4).toString('hex')}.tmp`);
     try {
       fs.copyFileSync(src, tmp);
       try {
@@ -916,7 +979,17 @@ async function atomicCopyFileWithRetry(src, dest, maxAttempts = 5) {
           fs.chmodSync(tmp, srcStat.mode & 0o777);
         }
       } catch { /* best effort */ }
-      fs.renameSync(tmp, dest);
+      try {
+        fs.renameSync(tmp, dest);
+      } catch (renameErr) {
+        // Clear read-only attribute on Windows if dest is read-only, then retry rename
+        if (process.platform === 'win32' && isTransientLockError(renameErr)) {
+          try { fs.chmodSync(dest, 0o666); } catch { /* ignore */ }
+          fs.renameSync(tmp, dest);
+        } else {
+          throw renameErr;
+        }
+      }
       return;
     } catch (err) {
       lastErr = err;
@@ -935,6 +1008,9 @@ async function removeFileWithRetry(filePath, maxAttempts = 5) {
       fs.rmSync(filePath, { force: true });
       return;
     } catch (err) {
+      if (process.platform === 'win32' && isTransientLockError(err)) {
+        try { fs.chmodSync(filePath, 0o666); } catch { /* ignore */ }
+      }
       lastErr = err;
       if (!isTransientLockError(err) || attempt === maxAttempts) break;
       await sleep(attempt * 80);
@@ -956,6 +1032,17 @@ function pruneEmptyDirs(rootDir, relDirs) {
   }
 }
 
+function collectParentDirs(relFiles) {
+  const dirs = new Set();
+  for (const rel of relFiles) {
+    const parts = rel.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      dirs.add(parts.slice(0, i).join('/'));
+    }
+  }
+  return dirs;
+}
+
 async function replacePluginDirectory(packageRoot, pluginDir, backupDir, {
   onBeforeWriteFile = null,
 } = {}) {
@@ -975,29 +1062,85 @@ async function replacePluginDirectory(packageRoot, pluginDir, backupDir, {
   const oldTree = walkTreeFiles(pluginDir, { rejectSymlinks: false, ignoreTopLevel });
   const newTree = walkTreeFiles(packageRoot, { rejectSymlinks: true, ignoreTopLevel });
 
+  const oldPreservedFiles = oldTree.files.filter((rel) => isPreservedLocalPath(rel));
   const oldManagedFiles = oldTree.files.filter((rel) => !isPreservedLocalPath(rel));
   const newManagedFiles = newTree.files.filter((rel) => !isPreservedLocalPath(rel));
   const oldSet = new Set(oldManagedFiles);
   const newSet = new Set(newManagedFiles);
+  const oldDirSet = new Set(oldTree.dirs);
+  const newParentDirs = collectParentDirs(newManagedFiles);
 
-  // Step 1: Backup all existing managed files before mutating pluginDir
+  // Pre-validate type collisions (Directory -> File & File -> Directory) before mutating anything
+  const dirToFileConflicts = [];
+  for (const rel of newManagedFiles) {
+    if (oldDirSet.has(rel)) {
+      const prefix = `${rel}/`;
+      const blockedPreserved = oldPreservedFiles.find((p) => p.startsWith(prefix));
+      if (blockedPreserved) {
+        throw Object.assign(
+          new Error(`更新路径与本地保留文件冲突，已取消替换: ${blockedPreserved}`),
+          { code: 'LOCAL_FILE_CONFLICT' },
+        );
+      }
+      dirToFileConflicts.push(rel);
+    }
+  }
+  const fileToDirConflicts = [];
+  for (const dirRel of newParentDirs) {
+    if (oldSet.has(dirRel)) {
+      fileToDirConflicts.push(dirRel);
+    } else if (oldPreservedFiles.includes(dirRel)) {
+      throw Object.assign(
+        new Error(`更新目录与本地保留文件冲突，已取消替换: ${dirRel}`),
+        { code: 'LOCAL_FILE_CONFLICT' },
+      );
+    }
+  }
+
+  // Step 1: Backup all existing managed files before mutating pluginDir (yielding periodically)
   fs.mkdirSync(backupDir, { recursive: true });
-  for (const rel of oldManagedFiles) {
+  for (let i = 0; i < oldManagedFiles.length; i++) {
+    const rel = oldManagedFiles[i];
     const src = path.join(pluginDir, ...rel.split('/'));
     const dst = path.join(backupDir, ...rel.split('/'));
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.copyFileSync(src, dst);
+    await copyFileWithRetry(src, dst);
+    if ((i + 1) % 32 === 0) await yieldEventLoop();
   }
   if (!fs.existsSync(path.join(backupDir, 'plugin.json'))) {
     throw Object.assign(new Error('升级前备份校验失败，已中止更新'), { code: 'BACKUP_FAILED' });
   }
 
-  // Step 2: Apply new files + remove obsolete files; rollback completely on ANY error
+  // Step 2: Resolve type collisions, apply new files, remove obsolete files; rollback completely on ANY error
   const writtenFiles = [];
   const removedFiles = [];
+  const removedSet = new Set();
 
   try {
-    for (const rel of newManagedFiles) {
+    // 2a. File -> Directory transitions: remove obsolete files blocking new directories first
+    for (const rel of fileToDirConflicts) {
+      const dst = path.join(pluginDir, ...rel.split('/'));
+      await removeFileWithRetry(dst);
+      removedFiles.push(rel);
+      removedSet.add(rel);
+    }
+
+    // 2b. Directory -> File transitions: remove obsolete managed files inside conflicting dirs, then remove empty dirs
+    for (const dirRel of dirToFileConflicts) {
+      const prefix = `${dirRel}/`;
+      for (const oldRel of oldManagedFiles) {
+        if (oldRel.startsWith(prefix) && !removedSet.has(oldRel)) {
+          await removeFileWithRetry(path.join(pluginDir, ...oldRel.split('/')));
+          removedFiles.push(oldRel);
+          removedSet.add(oldRel);
+        }
+      }
+      const subDirs = oldTree.dirs.filter((d) => d === dirRel || d.startsWith(prefix));
+      pruneEmptyDirs(pluginDir, subDirs);
+    }
+
+    // 2c. Write new/updated managed files (yielding periodically to keep HTTP server responsive)
+    for (let i = 0; i < newManagedFiles.length; i++) {
+      const rel = newManagedFiles[i];
       const src = path.join(packageRoot, ...rel.split('/'));
       const dst = path.join(pluginDir, ...rel.split('/'));
       if (typeof onBeforeWriteFile === 'function') {
@@ -1005,13 +1148,19 @@ async function replacePluginDirectory(packageRoot, pluginDir, backupDir, {
       }
       await atomicCopyFileWithRetry(src, dst);
       writtenFiles.push(rel);
+      if ((i + 1) % 32 === 0) await yieldEventLoop();
     }
 
+    // 2d. Remove remaining obsolete managed files
+    let rmTick = 0;
     for (const rel of oldManagedFiles) {
-      if (!newSet.has(rel)) {
+      if (!newSet.has(rel) && !removedSet.has(rel)) {
         const dst = path.join(pluginDir, ...rel.split('/'));
         await removeFileWithRetry(dst);
         removedFiles.push(rel);
+        removedSet.add(rel);
+        rmTick++;
+        if (rmTick % 32 === 0) await yieldEventLoop();
       }
     }
 
@@ -1022,33 +1171,45 @@ async function replacePluginDirectory(packageRoot, pluginDir, backupDir, {
       removedCount: removedFiles.length,
     };
   } catch (installErr) {
-    let rollbackError = null;
-    try {
-      // Remove brand-new files that did not exist before update
-      for (const rel of writtenFiles) {
-        if (!oldSet.has(rel)) {
-          const dst = path.join(pluginDir, ...rel.split('/'));
-          try { await removeFileWithRetry(dst); } catch { /* continue restoring */ }
-        }
-      }
-      // Restore all backed-up files (both overwritten and removed)
-      const toRestore = new Set([...writtenFiles.filter((r) => oldSet.has(r)), ...removedFiles, 'plugin.json']);
-      for (const rel of toRestore) {
-        const bak = path.join(backupDir, ...rel.split('/'));
+    const rollbackErrors = [];
+    // Remove brand-new files that did not exist before update (must run before restoring File->Dir/Dir->File entries)
+    for (let i = 0; i < writtenFiles.length; i++) {
+      const rel = writtenFiles[i];
+      if (!oldSet.has(rel)) {
         const dst = path.join(pluginDir, ...rel.split('/'));
-        if (fs.existsSync(bak)) {
-          await atomicCopyFileWithRetry(bak, dst);
+        try {
+          await removeFileWithRetry(dst);
+        } catch (e) {
+          rollbackErrors.push(`remove ${rel}: ${e && e.message ? e.message : e}`);
         }
       }
-      pruneEmptyDirs(pluginDir, newTree.dirs);
-    } catch (rbErr) {
-      rollbackError = String(rbErr && rbErr.message ? rbErr.message : rbErr);
+      if ((i + 1) % 32 === 0) await yieldEventLoop();
+    }
+    try { pruneEmptyDirs(pluginDir, [...newParentDirs, ...newTree.dirs]); } catch { /* best effort */ }
+
+    // Restore all backed-up files (plugin.json first, then overwritten & removed files)
+    const toRestore = ['plugin.json', ...new Set([...writtenFiles.filter((r) => oldSet.has(r)), ...removedFiles])];
+    const restoredSeen = new Set();
+    for (let i = 0; i < toRestore.length; i++) {
+      const rel = toRestore[i];
+      if (restoredSeen.has(rel)) continue;
+      restoredSeen.add(rel);
+      const bak = path.join(backupDir, ...rel.split('/'));
+      const dst = path.join(pluginDir, ...rel.split('/'));
+      if (fs.existsSync(bak)) {
+        try {
+          await atomicCopyFileWithRetry(bak, dst);
+        } catch (e) {
+          rollbackErrors.push(`restore ${rel}: ${e && e.message ? e.message : e}`);
+        }
+      }
+      if ((i + 1) % 32 === 0) await yieldEventLoop();
     }
 
     const wrapped = new Error(String(installErr && installErr.message ? installErr.message : installErr));
     wrapped.code = (installErr && installErr.code) || 'INSTALL_FAILED';
-    wrapped.rolledBack = !rollbackError;
-    if (rollbackError) wrapped.rollbackError = rollbackError;
+    wrapped.rolledBack = rollbackErrors.length === 0;
+    if (rollbackErrors.length > 0) wrapped.rollbackError = rollbackErrors.slice(0, 5).join('; ');
     throw wrapped;
   }
 }
@@ -1106,13 +1267,37 @@ function createUpdateManager({
     snoozedVersion: '',
   };
 
+  function sanitizePersistedRelease(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const parsedVer = parseSemver(raw.version);
+    if (!parsedVer || parsedVer.prerelease.length > 0) return null;
+    const tb = raw.tarballUrl ? validateDownloadUrl(raw.tarballUrl, { allowLocalHttp }) : { ok: false };
+    const cs = raw.checksumUrl ? validateDownloadUrl(raw.checksumUrl, { allowLocalHttp }) : { ok: false };
+    const html = raw.htmlUrl ? validateDownloadUrl(raw.htmlUrl, { allowLocalHttp }) : { ok: false };
+    const digest = typeof raw.tarballDigest === 'string' && /^[0-9a-f]{64}$/i.test(raw.tarballDigest.trim())
+      ? raw.tarballDigest.trim().toLowerCase()
+      : '';
+    return {
+      version: parsedVer.version,
+      tagName: typeof raw.tagName === 'string' ? raw.tagName : `v${parsedVer.version}`,
+      name: typeof raw.name === 'string' ? raw.name : `v${parsedVer.version}`,
+      body: typeof raw.body === 'string' ? raw.body.slice(0, MAX_RELEASE_NOTES_CHARS) : '',
+      htmlUrl: html.ok ? html.url : `https://github.com/${DEFAULT_REPO}/releases/tag/v${parsedVer.version}`,
+      publishedAt: typeof raw.publishedAt === 'string' ? raw.publishedAt : '',
+      tarballUrl: tb.ok ? tb.url : '',
+      tarballSize: Number.isFinite(Number(raw.tarballSize)) ? Math.max(0, Number(raw.tarballSize)) : 0,
+      tarballDigest: digest,
+      checksumUrl: cs.ok ? cs.url : '',
+    };
+  }
+
   function loadPersisted() {
     try {
       const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'));
       if (raw && typeof raw === 'object') {
         persisted = {
           lastCheckedAt: Number(raw.lastCheckedAt) || 0,
-          latestRelease: raw.latestRelease && typeof raw.latestRelease === 'object' ? raw.latestRelease : null,
+          latestRelease: sanitizePersistedRelease(raw.latestRelease),
           dismissedVersion: typeof raw.dismissedVersion === 'string' ? raw.dismissedVersion : '',
           remindAfter: Number(raw.remindAfter) || 0,
           snoozedVersion: typeof raw.snoozedVersion === 'string' ? raw.snoozedVersion : '',
@@ -1122,12 +1307,14 @@ function createUpdateManager({
   }
 
   function savePersisted() {
+    const tmp = `${statePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     try {
       fs.mkdirSync(resolvedDataDir, { recursive: true });
-      const tmp = `${statePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2), 'utf8');
       fs.renameSync(tmp, statePath);
-    } catch { /* best effort */ }
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    }
   }
 
   loadPersisted();
@@ -1259,9 +1446,14 @@ function createUpdateManager({
   }
 
   function remindLater(version, durationMs = snoozeDurationMs) {
-    const target = typeof version === 'string' && version.trim()
-      ? (parseSemver(version) ? parseSemver(version).version : '')
-      : (persisted.latestRelease && persisted.latestRelease.version ? persisted.latestRelease.version : '');
+    let target = '';
+    if (typeof version === 'string' && version.trim()) {
+      const parsed = parseSemver(version);
+      if (!parsed) return { ok: false, error: '无效的版本号' };
+      target = parsed.version;
+    } else if (persisted.latestRelease && persisted.latestRelease.version) {
+      target = persisted.latestRelease.version;
+    }
     const dur = Number.isFinite(Number(durationMs)) && Number(durationMs) > 0
       ? Math.min(Number(durationMs), 30 * 24 * 60 * 60 * 1000)
       : snoozeDurationMs;
@@ -1293,6 +1485,28 @@ function createUpdateManager({
       const msg = `当前已是最新版本 (v${runningVersion})`;
       setInstallState({ phase: 'idle', error: '', message: msg, rolledBack: false });
       return { ok: false, code: 'UP_TO_DATE', error: msg, status: getStatus() };
+    }
+
+    const diskVersion = readPluginVersionFromDisk(resolvedPluginDir);
+    const diskCmp = compareSemver(rel.version, diskVersion);
+    if (diskCmp !== null && diskCmp <= 0 && compareSemver(diskVersion, runningVersion) > 0) {
+      setInstallState({
+        phase: 'installed',
+        progress: 100,
+        message: `v${diskVersion} 已安装完成，请重启 QuickDoc 生效`,
+        error: '',
+        rolledBack: false,
+        targetVersion: diskVersion,
+        installedVersion: diskVersion,
+        requiresRestart: true,
+      });
+      return {
+        ok: true,
+        installedVersion: diskVersion,
+        releaseNotes: rel.body || '',
+        requiresRestart: true,
+        status: getStatus(),
+      };
     }
 
     const attemptId = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
@@ -1332,9 +1546,9 @@ function createUpdateManager({
         },
       });
 
-      // 2. Verify SHA-256 (SHA256SUMS.txt if present in Release, else GitHub asset digest if present)
+      // 2. Verify SHA-256 (fail closed: require SHA256SUMS.txt or GitHub asset digest; cross-check if both exist)
       setInstallState({ phase: 'verifying', progress: 100, message: '正在校验 SHA-256 完整性…' });
-      let expectedHash = '';
+      let sumHash = '';
       if (rel.checksumUrl) {
         let sumText;
         try {
@@ -1351,18 +1565,22 @@ function createUpdateManager({
             { code: 'CHECKSUM_FETCH_FAILED' },
           );
         }
-        expectedHash = parseSha256Sums(sumText, TARBALL_ASSET_NAME) || '';
-        if (!expectedHash) {
+        sumHash = parseSha256Sums(sumText, TARBALL_ASSET_NAME) || '';
+        if (!sumHash) {
           throw Object.assign(
             new Error(`SHA256SUMS.txt 中未找到 ${TARBALL_ASSET_NAME} 的校验值，已中止安装`),
             { code: 'CHECKSUM_MISSING_ENTRY' },
           );
         }
-      } else if (rel.tarballDigest) {
-        expectedHash = rel.tarballDigest;
       }
-
-      if (expectedHash && expectedHash !== dl.sha256) {
+      const digestHash = rel.tarballDigest || '';
+      if (!sumHash && !digestHash) {
+        throw Object.assign(
+          new Error('Release 缺少 SHA-256 校验信息（SHA256SUMS.txt 或资产摘要），出于安全原因已中止安装'),
+          { code: 'CHECKSUM_MISSING' },
+        );
+      }
+      if ((sumHash && sumHash !== dl.sha256) || (digestHash && digestHash !== dl.sha256)) {
         throw Object.assign(
           new Error('更新包 SHA-256 校验不匹配，文件可能损坏或被篡改，已中止安装'),
           { code: 'CHECKSUM_MISMATCH' },
@@ -1371,6 +1589,7 @@ function createUpdateManager({
 
       // 3. Safe streaming extraction (0 symlinks, anti-tar-slip)
       setInstallState({ phase: 'extracting', message: '正在解压更新包…' });
+      await yieldEventLoop();
       await extractTarGzSafe(tarballPath, extractDir);
 
       // 4. Validate extracted plugin bundle
@@ -1381,6 +1600,7 @@ function createUpdateManager({
 
       // 5. Replace installed plugin files with backup & automatic rollback
       setInstallState({ phase: 'installing', message: `正在安装 v${validated.version}…` });
+      await yieldEventLoop();
       await replacePluginDirectory(validated.packageRoot, resolvedPluginDir, backupDir, {
         onBeforeWriteFile,
       });
@@ -1434,6 +1654,17 @@ function createUpdateManager({
     if (installInFlight) {
       return { ok: false, alreadyRunning: true, promise: installInFlight, status: getStatus() };
     }
+    const targetVer = (persisted.latestRelease && persisted.latestRelease.version) || '';
+    setInstallState({
+      phase: 'downloading',
+      progress: 0,
+      message: targetVer ? `准备下载 v${targetVer}…` : '正在准备更新…',
+      error: '',
+      rolledBack: false,
+      targetVersion: targetVer,
+      installedVersion: '',
+      requiresRestart: false,
+    });
     const p = runInstallPipeline().finally(() => {
       installInFlight = null;
     });
@@ -1482,6 +1713,7 @@ function createUpdateManager({
 
   return {
     getCurrentVersion: () => runningVersion,
+    isInstalling: () => Boolean(installInFlight),
     getStatus,
     maybeTriggerBackgroundCheck,
     checkForUpdates,

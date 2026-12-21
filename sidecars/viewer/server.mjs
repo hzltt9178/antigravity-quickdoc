@@ -912,6 +912,10 @@ async function handleApi(req, res, url) {
     const hours = Number(body && body.hours);
     const durationMs = Number.isFinite(hours) && hours > 0 ? hours * 60 * 60 * 1000 : undefined;
     const result = updater.remindLater(body && body.version, durationMs);
+    if (!result.ok) {
+      fail(res, 400, 'INVALID_VERSION', result.error || '无效的版本号');
+      return;
+    }
     ok(res, result.status);
     return;
   }
@@ -947,6 +951,10 @@ async function handleApi(req, res, url) {
   }
 
   if (route === '/api/update/restart' && req.method === 'POST') {
+    if (updater.isInstalling()) {
+      fail(res, 409, 'INSTALL_IN_PROGRESS', '正在安装更新，请待安装完成后再重启');
+      return;
+    }
     const st = updater.getStatus();
     if (!st.pendingRestart && st.installState.phase !== 'installed') {
       fail(res, 409, 'NO_PENDING_UPDATE', '当前没有待重启生效的新版本');
@@ -957,6 +965,7 @@ async function handleApi(req, res, url) {
     setTimeout(() => {
       try {
         server.close(() => process.exit(0));
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
       } catch {
         process.exit(0);
       }
