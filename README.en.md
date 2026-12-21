@@ -7,6 +7,7 @@
   <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/hzltt9178/antigravity-quickdoc?style=flat-square&color=10B981"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-475569?style=flat-square">
   <img alt="Antigravity Plugin" src="https://img.shields.io/badge/Antigravity%20Plugin-%E2%89%A5%202.0-2563EB?style=flat-square">
+  <a href="https://github.com/biTQ-m/awesome-antigravity-plugins"><img alt="Mentioned in Awesome Antigravity Plugins" src="https://img.shields.io/badge/Awesome-Antigravity%20Plugins-6366f1?style=flat-square&logo=google&logoColor=white"></a>
   <img alt="Node.js 20+" src="https://img.shields.io/badge/node-%E2%89%A5%2020-339933?style=flat-square&logo=nodedotjs&logoColor=white">
 </p>
 
@@ -41,6 +42,9 @@
 | 🗂️ | **Cross-project access** | Not limited to the current workspace. Open, edit and `Ctrl+S` files in ordinary project and document folders. System folders, Antigravity internals and executables are blocked. |
 | ✍️ | **Preview first, double-click to edit** | Read-only by default to avoid accidents. Double-click a paragraph, cell or code line to edit in place; `Esc` returns to preview. |
 | 🧬 | **Lossless saving** | `.docx` / `.pptx` / `.xlsx` are patched at the OOXML level. Only the parts you changed are rewritten; styles, formulas, charts and the rest stay as they were. |
+| 📊 | **PPT slide management and editing** | `.pptx`: add, duplicate, delete and reorder slides, add text boxes, delete paragraphs; edit text boxes, tables and speaker notes directly. |
+| 🧮 | **Spreadsheet selection and row/column tools** | `.xlsx` / `.csv` / `.tsv`: drag-select ranges, select whole rows or columns, copy as TSV with `Ctrl+C`, live count / sum / average, formula bar editing; insert / delete rows and columns, sort by column, multi-value column filters. `.xlsx` sheets can also be added, renamed and deleted. |
+| 🖱️ | **Drag-and-drop, web and SVG** | Drag a file into the panel to open it. HTML preview stays in a strict sandbox with in-page find and anchor jumps; `.svg` can be rotated, given a different background, and edited in preview / source mode. |
 | 💬 | **Quote to AI** | Select text and click "Quote". Stack up to 12 quotes, type a question and press `Enter` to send it to the current main conversation. After saving, "send to AI for review?" appears for 3.5 seconds. |
 | 🔗 | **`Ctrl+Click` navigation** | Jump to table-of-contents entries, bookmarks, heading anchors, references like `[1]`, cells, slides, local relative documents and web links. `Alt+←` / `Alt+→` go back and forward. |
 | 🔍 | **Find and replace** | `Ctrl+H` in every editable format, with case matching and replace one / replace all. `.docx` matches text that spans multiple Word runs. |
@@ -48,15 +52,6 @@
 | 🛟 | **Write protection** | Before overwriting an Office file, the last 10 versions are backed up to the plugin data folder (never next to your files). An mtime-based optimistic lock prevents overwrites, and external changes refresh within about a second. |
 | ↗️ | **Open in default app** | The `↗` button opens the file in your system default (Word, WPS, PowerPoint, Excel, VS Code, Typora and so on). Script files such as `.js` open in an editor instead of being executed. |
 | 📴 | **Offline** | All rendering engines ship with the plugin and make no external network requests. External links open only when you `Ctrl+Click` them. |
-
-<details>
-<summary><b>PPT and spreadsheet editing added in 1.3.0</b></summary>
-
-- **PPTX**: add, duplicate, delete and reorder slides; add text boxes and delete paragraphs; edit text boxes, tables and speaker notes directly.
-- **Excel / CSV / TSV**: drag-select ranges, select whole rows or columns, copy as TSV with `Ctrl+C`, live count / sum / average, formula bar editing; insert / delete rows and columns, sort by column, multi-value column filters; `.xlsx` sheets can be added, renamed and deleted.
-- **Other**: drag a file into the panel to open it; HTML preview stays in a strict sandbox with in-page find and anchor jumps; `.svg` can be rotated, given a different background, and edited in "Preview | Source" mode.
-
-</details>
 
 <a id="formats"></a>
 

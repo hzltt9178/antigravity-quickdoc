@@ -7,6 +7,7 @@
   <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/hzltt9178/antigravity-quickdoc?style=flat-square&color=10B981"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-475569?style=flat-square">
   <img alt="Antigravity Plugin" src="https://img.shields.io/badge/Antigravity%20Plugin-%E2%89%A5%202.0-2563EB?style=flat-square">
+  <a href="https://github.com/biTQ-m/awesome-antigravity-plugins"><img alt="Mentioned in Awesome Antigravity Plugins" src="https://img.shields.io/badge/Awesome-Antigravity%20Plugins-6366f1?style=flat-square&logo=google&logoColor=white"></a>
   <img alt="Node.js 20+" src="https://img.shields.io/badge/node-%E2%89%A5%2020-339933?style=flat-square&logo=nodedotjs&logoColor=white">
 </p>
 
@@ -41,6 +42,9 @@
 | 🗂️ | **跨项目读写** | 不限于当前工作区。普通项目和文档目录里的文件都能打开、编辑、`Ctrl+S` 保存。系统目录、Antigravity 内部目录和可执行文件会被拦截。 |
 | ✍️ | **预览优先，双击编辑** | 默认只读，避免误触。双击段落、单元格或代码行进入原位编辑，`Esc` 回到预览。 |
 | 🧬 | **无损保存** | `.docx` / `.pptx` / `.xlsx` 直接改动 OOXML 里被修改的部分，其余内容（样式、公式、图表等）原样保留。 |
+| 📊 | **PPT 页面管理与编辑** | `.pptx` 可新建、复制、删除、上下移动幻灯片，添加文本框、删除段落；文本框、表格、演讲者备注可直接改写。 |
+| 🧮 | **表格选区与行列操作** | `.xlsx` / `.csv` / `.tsv` 支持拖选区域、整行整列选择、`Ctrl+C` 复制为 TSV、选区计数 / 求和 / 均值、公式栏编辑；可插入 / 删除行列、按列排序、列头多选筛选；`.xlsx` 还能新建、重命名、删除工作表。 |
+| 🖱️ | **拖拽打开与网页 / SVG** | 把文件拖进面板即可打开。HTML 预览保持严格沙箱，支持页内查找和锚点跳转；`.svg` 可旋转、切换背景，并支持预览 / 源码双模式。 |
 | 💬 | **引用发给 AI** | 划选文字点「引用」，最多叠加 12 条，输入问题按 `Enter` 直接发到当前主对话；保存后也可一键「发给AI复核?」。 |
 | 🔗 | **`Ctrl+Click` 跳转** | 目录、书签、标题锚点、参考文献 `[1]`、单元格、幻灯片页、本地相对路径文档和网页链接都能跳，并支持 `Alt+←` / `Alt+→` 前进后退。 |
 | 🔍 | **查找替换** | 所有可编辑格式支持 `Ctrl+H`，可区分大小写、逐项或全部替换；`.docx` 能匹配跨 Word Run 的文本。 |
@@ -48,15 +52,6 @@
 | 🛟 | **防写坏** | 覆盖 Office 文档前自动备份最近 10 份到插件数据目录，不污染原文件夹；用修改时间做乐观锁；文件被外部改动后约 1 秒内自动刷新。 |
 | ↗️ | **系统默认软件打开** | 右上角 `↗` 用 Word / WPS / PowerPoint / Excel / VS Code / Typora 等本机默认软件打开当前文件。`.js` 等脚本类文件会改用编辑器打开，不会被执行。 |
 | 📴 | **离线运行** | 渲染引擎全部随插件打包，不请求外部网络；外部链接只在你 `Ctrl+Click` 时才会打开。 |
-
-<details>
-<summary><b>1.3.0 新增的 PPT 与表格编辑能力</b></summary>
-
-- **PPTX**：新建、复制、删除、上下移动幻灯片，添加文本框、删除段落；文本框、表格、演讲者备注可直接改写。
-- **Excel / CSV / TSV**：拖选区域、整行整列选择、`Ctrl+C` 复制为 TSV、选区计数 / 求和 / 均值、公式栏编辑；插入 / 删除行列、按列排序、列头多选筛选；`.xlsx` 支持新建、重命名、删除工作表。
-- **其他**：支持拖拽文件进面板打开；HTML 预览保持严格沙箱，支持页内查找和锚点跳转；`.svg` 可旋转、切换背景，并支持「预览 | 源码」双模式。
-
-</details>
 
 <a id="formats"></a>
 
