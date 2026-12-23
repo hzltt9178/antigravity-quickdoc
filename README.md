@@ -8,6 +8,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-475569?style=flat-square">
   <img alt="Antigravity Plugin" src="https://img.shields.io/badge/Antigravity%20Plugin-%E2%89%A5%202.0-2563EB?style=flat-square">
   <a href="https://github.com/biTQ-m/awesome-antigravity-plugins"><img alt="Mentioned in Awesome Antigravity Plugins" src="https://img.shields.io/badge/Awesome-Antigravity%20Plugins-6366f1?style=flat-square&logo=google&logoColor=white"></a>
+  <a href="https://github.com/azwosile/agy-market-catalog/blob/main/data/plugins/hzltt9178__antigravity-quickdoc.yml"><img alt="AGY Market 已收录" src="https://img.shields.io/badge/AGY%20Market-%E5%B7%B2%E6%94%B6%E5%BD%95-F59E0B?style=flat-square"></a>
   <img alt="Node.js 20+" src="https://img.shields.io/badge/node-%E2%89%A5%2020-339933?style=flat-square&logo=nodedotjs&logoColor=white">
 </p>
 
